@@ -1,0 +1,29 @@
+
+
+services:
+  # 1. The Distributed Cache (Rate Limiting)
+  redis:
+    image: redis:7-alpine
+    container_name: causant_redis
+    ports:
+      - "6379:6379"
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # 2. Local Database (If you aren't pointing directly to Supabase cloud)
+  # postgres:
+  #   image: postgres:15-alpine
+  #   ...
+
+volumes:
+  redis_data:
+
+
+
+  # docker-compose up -d

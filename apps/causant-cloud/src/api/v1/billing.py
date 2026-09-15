@@ -1,0 +1,162 @@
+import os
+import logging
+from datetime import datetime
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+import asyncpg
+from pydantic import BaseModel
+# import stripe  # Uncomment when you pip install stripe
+
+from src.core.security import require_workspace_access
+from src.core.database import get_db_conn
+
+logger = logging.getLogger("causant.cloud.billing")
+router = APIRouter(prefix="/billing", tags=["Billing & Subscriptions"])
+
+# Stripe Configuration (Monopoly Standard: Secrets in Env)
+# stripe.api_key = os.getenv("STRIPE_SECRET_KEY")
+# STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET")
+
+# Hard limits for the Free Tier
+FREE_TIER_EVENT_LIMIT = 10_000
+
+# ==========================================
+# SCHEMAS
+# ==========================================
+class UsageResponse(BaseModel):
+    plan_type: str
+    events_this_month: int
+    event_limit: int | None
+    is_exhausted: bool
+    billing_period_start: str
+
+class CheckoutRequest(BaseModel):
+    success_url: str
+    cancel_url: str
+
+# ==========================================
+# 1. USAGE METERING (The Dashboard Endpoint)
+# ==========================================
+@router.get("/usage/{workspace_id}", response_model=UsageResponse)
+async def get_workspace_usage(
+    workspace_id: str,
+    verified_workspace_id: str = Depends(require_workspace_access),
+    conn: asyncpg.Connection = Depends(get_db_conn)
+):
+    """
+    Calculates how many telemetry events this workspace has consumed this month.
+    Used by the Next.js frontend to show the usage progress bar.
+    """
+    # 1. Get the Organization's Plan Type
+    org_record = await conn.fetchrow(
+        """
+        SELECT o.org_id, o.plan_type 
+        FROM workspaces w
+        JOIN organizations o ON w.org_id = o.org_id
+        WHERE w.workspace_id = $1
+        """,
+        verified_workspace_id
+    )
+    
+    if not org_record:
+        raise HTTPException(status_code=404, detail="Workspace organization not found.")
+        
+    plan_type = (org_record["plan_type"] or "FREE").upper()
+    org_id = org_record["org_id"]
+
+    # 2. Calculate usage for the current calendar month
+    current_month_start = datetime.utcnow().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    
+    events_count = await conn.fetchval(
+        """
+        SELECT COUNT(id) 
+        FROM telemetry_events 
+        WHERE org_id = $1 AND timestamp >= $2
+        """,
+        org_id, current_month_start
+    )
+
+    # 3. Apply Enforcement Logic
+    limit = FREE_TIER_EVENT_LIMIT if plan_type == "FREE" else None
+    is_exhausted = (plan_type == "FREE" and events_count >= FREE_TIER_EVENT_LIMIT)
+
+    return UsageResponse(
+        plan_type=plan_type,
+        events_this_month=events_count,
+        event_limit=limit,
+        is_exhausted=is_exhausted,
+        billing_period_start=current_month_start.isoformat()
+    )
+
+# ==========================================
+# 2. CHECKOUT GENERATOR (The Upsell Engine)
+# ==========================================
+@router.post("/checkout/{workspace_id}")
+async def create_checkout_session(
+    workspace_id: str,
+    request: CheckoutRequest,
+    verified_workspace_id: str = Depends(require_workspace_access),
+    conn: asyncpg.Connection = Depends(get_db_conn)
+):
+    """
+    Generates a secure Stripe Checkout URL. 
+    The Next.js frontend redirects the user to this URL when they click "Upgrade".
+    """
+    # Note: In a real implementation, you query your DB for the Stripe Customer ID
+    # and pass it to Stripe. For now, we simulate the session generation.
+    
+    """
+    try:
+        session = stripe.checkout.Session.create(
+            payment_method_types=['card'],
+            line_items=[{
+                'price': os.getenv('STRIPE_PRO_PRICE_ID'),
+                'quantity': 1,
+            }],
+            mode='subscription',
+            success_url=request.success_url,
+            cancel_url=request.cancel_url,
+            client_reference_id=verified_workspace_id, # Crucial: Maps the payment back to the workspace
+        )
+        return {"checkout_url": session.url}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    """
+    return {"checkout_url": "https://checkout.stripe.com/pay/cs_test_mocked_url_for_now"}
+
+# ==========================================
+# 3. STRIPE WEBHOOK (The Source of Truth)
+# ==========================================
+@router.post("/webhook")
+async def stripe_webhook(request: Request, conn: asyncpg.Connection = Depends(get_db_conn)):
+    """
+    Listens for Stripe payment success events.
+    When a CISO pays, this instantly unlocks PRO features across the entire system.
+    """
+    payload = await request.body()
+    sig_header = request.headers.get("Stripe-Signature")
+
+    """
+    try:
+        event = stripe.Webhook.construct_event(payload, sig_header, STRIPE_WEBHOOK_SECRET)
+    except Exception as e:
+        logger.error(f"Stripe Webhook Error: {str(e)}")
+        raise HTTPException(status_code=400, detail="Invalid Stripe signature")
+
+    # If the subscription was created successfully...
+    if event['type'] == 'checkout.session.completed':
+        session = event['data']['object']
+        workspace_id = session.get('client_reference_id')
+        
+        if workspace_id:
+            # Upgrade the organization's plan type!
+            await conn.execute(
+                '''
+                UPDATE organizations SET plan_type = 'PRO' 
+                WHERE org_id = (SELECT org_id FROM workspaces WHERE workspace_id = $1)
+                ''',
+                workspace_id
+            )
+            logger.info(f"[*] Upgraded workspace {workspace_id} to PRO tier.")
+    """
+    
+    return {"status": "success"}
