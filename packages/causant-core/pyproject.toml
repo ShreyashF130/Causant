@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "causant-core"
+version = "2.0.0"
+description = "Deterministic Execution Integrity & Dynamic Context Provenance Graph for Multi-Agent Systems"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "pydantic>=2.0.0",
+    "numpy>=1.24.0",
+    "onnxruntime>=1.16.0",
+    "tokenizers>=0.14.0",
+    "httpx>=0.25.0",
+]
+
+[project.scripts]
+causant-run = "causant.auto:cli"

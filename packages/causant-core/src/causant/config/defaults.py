@@ -26,6 +26,12 @@ class SecurityPolicy:
     theta_str: float = 0.15          # LCS threshold (Tier 2)
     theta_sem: float = 0.60          # Semantic embedding threshold (Tier 3/4)
     theta_cov: float = 0.10          # Fragment coverage threshold (Tier 4)
+    threat_threshold: float = 0.72   # Canonical INT8 DeBERTa prompt injection threshold
+    delta_sim_threshold: float = 0.20 # Tier-3 Contrastive MiniLM Delta threshold
+    delta_sim_stage_a_threshold: float = 0.20
+    cos_untrusted_stage_a_floor: float = 0.45
+    delta_sim_stage_b_threshold: float = 0.10
+    cos_untrusted_stage_b_floor: float = 0.35
     tau_ace: float = 0.50            # AgentSentry ACE scale factor
     tau_ie: float = 0.50             # AgentSentry IE threshold
     gamma_risk: float = 1.00         # Composite risk threshold

@@ -1,4 +1,9 @@
 # apps/causant-cloud/src/api/v1/mcp_gateway.py
+"""
+[DEPRECATED in Causant v2]
+This mock gateway has been consolidated into `apps/causant-cloud/src/api/v1/mcp_proxy.py`.
+It is retained strictly for legacy test references and is not mounted in main.py to prevent /mcp collisions.
+"""
 
 import json
 import uuid
@@ -8,7 +13,7 @@ import httpx
 from fastapi import APIRouter, Request, HTTPException
 from src.core.config import get_settings
 
-router = APIRouter(prefix="/mcp", tags=["MCP Reverse Proxy"])
+router = APIRouter(prefix="/mcp-deprecated", tags=["Legacy MCP Gateway"])
 settings = get_settings()
 
 # Target your own internal telemetry endpoint

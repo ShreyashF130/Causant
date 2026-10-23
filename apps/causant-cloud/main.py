@@ -307,41 +307,116 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 )
 logger = logging.getLogger("causant.gateway")
+from src.proxy.telemetry_shipper import ZeroKnowledgeTelemetryShipper
+
 settings = get_settings()
 ENVIRONMENT = os.getenv("CAUSANT_ENV", "dev")
+DEPLOYMENT_MODE = getattr(settings, "CAUSANT_DEPLOYMENT_MODE", "HYBRID_DEV")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info("Booting Causant Enterprise Cloud Gateway...")
+    mode = getattr(settings, "CAUSANT_DEPLOYMENT_MODE", "HYBRID_DEV")
+    logger.info(f"Booting Causant Enterprise Cloud Gateway in [{mode}] mode...")
     
-    # 1. Initialize Postgres Connection Pool
-    await database.init_db_pool(settings.SUPABASE_DB_URL)
-    
-    # <--- FIXED: Fetch the live memory reference from the module
-    app.state.db_pool = database._pool 
-    logger.info("Database pool connected.")
+    # Initialize Zero-Knowledge Telemetry Shipper for Enforcer & Hybrid pipelines
+    control_plane_url = getattr(settings, "CONTROL_PLANE_URL", "http://localhost:8000")
+    api_key = getattr(settings, "CONTROL_PLANE_API_KEY", "") or os.getenv("CAUSANT_API_KEY", "causant_internal_key")
+    shipper = ZeroKnowledgeTelemetryShipper(
+        cloud_gateway_url=control_plane_url,
+        api_key=api_key
+    )
+    await shipper.start()
+    app.state.telemetry_shipper = shipper
+    auditor_task = None
 
-    # 2. Redis Connection Check
-    try:
-        await redis_client.ping()
-        logger.info("Redis distributed rate-limiter connected.")
-    except Exception as e:
-        logger.warning(f"Redis unavailable: {e}. Rate limiter failing OPEN.")
+    if mode == "ENFORCER":
+        # ====================================================================
+        # CUSTOMER-HOSTED DATA PLANE (ENFORCER)
+        # Bypasses cloud DB initialization entirely. Zero credentials required.
+        # ====================================================================
+        app.state.db_pool = None
+        logger.info("[ENFORCER Mode] Customer VPC data plane active. Zero cloud DB credentials required.")
 
-    # 3. Boot NeuroTaint Offline Forensic Auditor
-    auditor = NeuroTaintAuditor(app.state.db_pool)
-    auditor_task = asyncio.create_task(auditor.run_audit_cycle())
-    logger.info("NeuroTaint Asynchronous Graph Auditor started.")
+        try:
+            await redis_client.ping()
+            logger.info("[ENFORCER Mode] Customer local Redis connected.")
+        except Exception as e:
+            logger.warning(f"[ENFORCER Mode] Local Redis offline: {e}. Utilizing in-process state tracker.")
 
-    yield
-    
-    logger.info("Draining connections...")
-    auditor_task.cancel()
-    await database.close_db_pool()
-    try:
-        await redis_client.aclose()
-    except Exception:
-        pass
+        yield
+
+        logger.info("[ENFORCER Mode] Draining connections...")
+        await shipper.stop()
+        try:
+            await redis_client.aclose()
+        except Exception:
+            pass
+
+    elif mode == "CONTROL_PLANE":
+        # ====================================================================
+        # HOSTED SAAS CONTROL PLANE
+        # Backed by Supabase; heavy ONNX models skipped to save cloud RAM.
+        # ====================================================================
+        await database.init_db_pool(settings.SUPABASE_DB_URL)
+        app.state.db_pool = database._pool
+        logger.info("[CONTROL_PLANE Mode] Database pool connected.")
+
+        try:
+            await redis_client.ping()
+            logger.info("[CONTROL_PLANE Mode] Redis distributed rate-limiter connected.")
+        except Exception as e:
+            logger.warning(f"Redis unavailable: {e}. Rate limiter failing OPEN.")
+
+        if app.state.db_pool:
+            auditor = NeuroTaintAuditor(app.state.db_pool)
+            auditor_task = asyncio.create_task(auditor.run_audit_cycle())
+            logger.info("[CONTROL_PLANE Mode] NeuroTaint Asynchronous Graph Auditor started.")
+
+        yield
+
+        logger.info("[CONTROL_PLANE Mode] Draining connections...")
+        if auditor_task:
+            auditor_task.cancel()
+        await shipper.stop()
+        await database.close_db_pool()
+        try:
+            await redis_client.aclose()
+        except Exception:
+            pass
+
+    else:
+        # ====================================================================
+        # HYBRID_DEV MODE (Local Unified Development)
+        # ====================================================================
+        await database.init_db_pool(settings.SUPABASE_DB_URL)
+        app.state.db_pool = database._pool
+        if app.state.db_pool:
+            logger.info("[HYBRID_DEV Mode] Database pool connected.")
+        else:
+            logger.info("[HYBRID_DEV Mode] Operating with in-memory stores (offline DB mode).")
+
+        try:
+            await redis_client.ping()
+            logger.info("Redis distributed rate-limiter connected.")
+        except Exception as e:
+            logger.warning(f"Redis unavailable: {e}. Rate limiter failing OPEN.")
+
+        if app.state.db_pool:
+            auditor = NeuroTaintAuditor(app.state.db_pool)
+            auditor_task = asyncio.create_task(auditor.run_audit_cycle())
+
+        yield
+
+        logger.info("Draining connections...")
+        if auditor_task:
+            auditor_task.cancel()
+        await shipper.stop()
+        await database.close_db_pool()
+        try:
+            await redis_client.aclose()
+        except Exception:
+            pass
+
     logger.info("Shutdown complete.")
 
 app = FastAPI(
@@ -356,7 +431,7 @@ app = FastAPI(
 # CORS Configuration
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "https://app.causant.com"] if ENVIRONMENT == "prod" else ["*"],
+    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000", "https://app.causant.com"],
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Causant-Api-Key", "x-causant-workspace-id"],
@@ -378,26 +453,61 @@ async def global_exception_handler(request: Request, exc: Exception):
         content={"detail": "Internal server error. Incident logged."}
     )
 
-# Mount Routers (Using exact consistent prefixes)
-app.include_router(api_keys.router, prefix=settings.API_V1_STR)
-app.include_router(vault_gateway.router, prefix=settings.API_V1_STR)
-app.include_router(policy.router, prefix=settings.API_V1_STR)
-app.include_router(telemetry.router, prefix=settings.API_V1_STR)
-app.include_router(billing.router, prefix=settings.API_V1_STR)
-app.include_router(dashboard.router, prefix=settings.API_V1_STR)
-app.include_router(organization.router, prefix=settings.API_V1_STR)
-app.include_router(analytics.router, prefix=settings.API_V1_STR)
-app.include_router(forensics.router, prefix=settings.API_V1_STR)
-app.include_router(integrations.router, prefix=settings.API_V1_STR)
-app.include_router(mcp_gateway.router, prefix=settings.API_V1_STR)
-app.include_router(rag.router, prefix=settings.API_V1_STR)
-app.include_router(mcp_proxy.router, prefix=settings.API_V1_STR)
-app.include_router(team.router, prefix=settings.API_V1_STR)
-
+# ============================================================================
+# ROUTER MOUNTING BY DEPLOYMENT MODE
+# ============================================================================
+if DEPLOYMENT_MODE == "ENFORCER":
+    # Lightweight Customer Data Plane
+    app.include_router(mcp_proxy.router, prefix=settings.API_V1_STR)
+    app.include_router(mcp_proxy.router, prefix="/api/v1")
+    app.include_router(rag.router, prefix=settings.API_V1_STR)
+    app.include_router(vault_gateway.router, prefix=settings.API_V1_STR)
+elif DEPLOYMENT_MODE == "CONTROL_PLANE":
+    # Hosted SaaS Control Plane Backed by Supabase
+    app.include_router(dashboard.router, prefix=settings.API_V1_STR)
+    app.include_router(dashboard.router, prefix="/api/v1")
+    app.include_router(forensics.router, prefix=settings.API_V1_STR)
+    app.include_router(forensics.router, prefix="/api/v1")
+    app.include_router(telemetry.router, prefix=settings.API_V1_STR)
+    app.include_router(telemetry.router, prefix="/api/v1")
+    app.include_router(policy.router, prefix=settings.API_V1_STR)
+    app.include_router(policy.router, prefix="/api/v1")
+    app.include_router(billing.router, prefix=settings.API_V1_STR)
+    app.include_router(organization.router, prefix=settings.API_V1_STR)
+    app.include_router(analytics.router, prefix=settings.API_V1_STR)
+    app.include_router(team.router, prefix=settings.API_V1_STR)
+    app.include_router(api_keys.router, prefix=settings.API_V1_STR)
+    app.include_router(api_keys.router, prefix="/api/v1")
+    app.include_router(integrations.router, prefix=settings.API_V1_STR)
+else:
+    # HYBRID_DEV: Mount all routers
+    app.include_router(api_keys.router, prefix=settings.API_V1_STR)
+    app.include_router(api_keys.router, prefix="/api/v1")
+    app.include_router(vault_gateway.router, prefix=settings.API_V1_STR)
+    app.include_router(policy.router, prefix=settings.API_V1_STR)
+    app.include_router(policy.router, prefix="/api/v1")
+    app.include_router(telemetry.router, prefix=settings.API_V1_STR)
+    app.include_router(telemetry.router, prefix="/api/v1")
+    app.include_router(billing.router, prefix=settings.API_V1_STR)
+    app.include_router(dashboard.router, prefix=settings.API_V1_STR)
+    app.include_router(dashboard.router, prefix="/api/v1")
+    app.include_router(organization.router, prefix=settings.API_V1_STR)
+    app.include_router(analytics.router, prefix=settings.API_V1_STR)
+    app.include_router(forensics.router, prefix=settings.API_V1_STR)
+    app.include_router(forensics.router, prefix="/api/v1")
+    app.include_router(integrations.router, prefix=settings.API_V1_STR)
+    app.include_router(rag.router, prefix=settings.API_V1_STR)
+    app.include_router(mcp_proxy.router, prefix=settings.API_V1_STR)
+    app.include_router(mcp_proxy.router, prefix="/api/v1")
+    app.include_router(team.router, prefix=settings.API_V1_STR)
 
 @app.get("/health", tags=["System"])
 async def health_check():
-    return {"status": "healthy", "environment": ENVIRONMENT}
+    return {
+        "status": "healthy",
+        "deployment_mode": DEPLOYMENT_MODE,
+        "environment": ENVIRONMENT
+    }
 
 if __name__ == "__main__":
     is_dev = (ENVIRONMENT == "dev")

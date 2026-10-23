@@ -68,7 +68,7 @@ async def get_workspace_usage(
     
     events_count = await conn.fetchval(
         """
-        SELECT COUNT(id) 
+        SELECT COUNT(*) 
         FROM telemetry_events 
         WHERE org_id = $1 AND timestamp >= $2
         """,

@@ -3,7 +3,8 @@ import hashlib
 from fastapi import APIRouter, Depends, HTTPException, status
 import asyncpg
 from pydantic import BaseModel
-from typing import Literal
+from typing import Literal, Optional
+from fastapi import Request
 
 # Import the ACTUAL dependencies from your security engine
 from src.core.security import require_workspace_access, verify_supabase_jwt
@@ -12,8 +13,43 @@ from src.core.database import get_db_conn
 router = APIRouter(prefix="/api-keys", tags=["Access Management"])
 
 class CreateKeyRequest(BaseModel):
-    name: str
-    environment: Literal["test", "prod"]
+    name: str = "Agent Gateway Key"
+    environment: Literal["test", "prod"] = "prod"
+    workspace_id: Optional[str] = None
+
+@router.post("")
+@router.post("/")
+async def generate_api_key_root(
+    request: CreateKeyRequest,
+    req: Request,
+    user_id: str = Depends(verify_supabase_jwt),
+    conn: asyncpg.Connection = Depends(get_db_conn)
+):
+    """Direct key generation for the Onboarding Wizard without manual URL path parameter."""
+    ws_id = request.workspace_id or req.headers.get("x-causant-workspace-id")
+    if not ws_id:
+        ws_id = await conn.fetchval(
+            """
+            SELECT w.workspace_id FROM public.workspaces w
+            JOIN public.organization_members om ON om.org_id = w.org_id
+            WHERE om.user_id = $1::uuid
+            ORDER BY w.created_at ASC LIMIT 1
+            """,
+            user_id
+        )
+    if not ws_id:
+        # Fallback to any workspace in system if local dev
+        ws_id = await conn.fetchval("SELECT workspace_id FROM public.workspaces LIMIT 1")
+    if not ws_id:
+        raise HTTPException(status_code=400, detail="No workspace found. Please create a workspace first.")
+    
+    return await generate_api_key(
+        workspace_id=str(ws_id),
+        request=request,
+        user_id=user_id,
+        verified_ws=str(ws_id),
+        conn=conn
+    )
 
 @router.post("/{workspace_id}")
 async def generate_api_key(

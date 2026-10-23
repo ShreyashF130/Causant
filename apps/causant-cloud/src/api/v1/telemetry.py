@@ -33,6 +33,8 @@ VALID_DETECTION_TIERS = {
 }
 
 
+import hashlib
+
 def _safe_uuid(val: Any, default_on_fail: bool = True) -> str:
     """Coerces arbitrary string/UUID values into RFC 4122 compliant UUID strings."""
     if not val:
@@ -40,11 +42,18 @@ def _safe_uuid(val: Any, default_on_fail: bool = True) -> str:
     try:
         return str(uuid.UUID(str(val)))
     except (ValueError, AttributeError, TypeError):
-        return str(uuid.uuid4()) if default_on_fail else None
+        # Deterministically convert arbitrary string to UUID
+        h = hashlib.md5(str(val).encode('utf-8')).hexdigest()
+        return str(uuid.UUID(h))
 
 
 @router.post(
     "",
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(enforce_telemetry_rate_limit)]
+)
+@router.post(
+    "/ingest",
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(enforce_telemetry_rate_limit)]
 )
@@ -116,6 +125,15 @@ async def ingest_telemetry_stream(
             evidence = item.get("evidence_payload")
             evidence_json = json.dumps(evidence) if isinstance(evidence, (dict, list)) else json.dumps({"raw": str(evidence)}) if evidence else None
 
+            cce_hex = str(item.get("cce_hex")) if item.get("cce_hex") else None
+            tier_triggered = str(item.get("tier_triggered")) if item.get("tier_triggered") else None
+            delta_sim = float(item["delta_sim_score"]) if item.get("delta_sim_score") is not None else None
+            lcs_score = float(item["lcs_score"]) if item.get("lcs_score") is not None else None
+            jev_noul = float(item["jev_noul_score"]) if item.get("jev_noul_score") is not None else None
+            eval_latency = float(item["evaluation_latency_ms"]) if item.get("evaluation_latency_ms") is not None else float(item.get("latency_ms", 0.0))
+            tainted_lits = item.get("tainted_literals_matched", [])
+            tainted_lits_json = json.dumps(tainted_lits) if isinstance(tainted_lits, list) else json.dumps([])
+
             edges_to_insert.append((
                 edge_uuid,
                 raw_workspace_uuid,
@@ -125,7 +143,14 @@ async def ingest_telemetry_stream(
                 flow_class,
                 detection_tier,
                 confidence,
-                evidence_json
+                evidence_json,
+                cce_hex,
+                tier_triggered,
+                delta_sim,
+                lcs_score,
+                jev_noul,
+                eval_latency,
+                tainted_lits_json
             ))
 
         # ----------------------------------------------------------------------
@@ -159,12 +184,24 @@ async def ingest_telemetry_stream(
                 "threat_score": float(item.get("threat_score", 0.0)),
                 "latency_ms": float(item.get("latency_ms", 0.0))
             })
-            # tool_result = str(item.get("tool_result")) if item.get("tool_result") is not None else None
             is_tainted = bool(item.get("is_tainted", False))
             canary_token = str(item.get("canary_token")) if item.get("canary_token") else None
             
             step_index = int(item.get("step_index", 1))
             boundary_index = int(item.get("boundary_index", 1))
+
+            cce_hex = str(item.get("cce_hex")) if item.get("cce_hex") else None
+            step0_bitmap = int(item.get("step0_intent_bitmap", 0))
+            pinned_entities = item.get("step0_pinned_entities", [])
+            pinned_json = json.dumps(pinned_entities) if isinstance(pinned_entities, (list, dict)) else json.dumps([])
+            origin_trust = str(item.get("origin_trust_tier", "INTERNAL_VERIFIED"))
+            tier_trig = str(item.get("tier_triggered")) if item.get("tier_triggered") else None
+            delta_sim = float(item["delta_sim_score"]) if item.get("delta_sim_score") is not None else None
+            lcs_score = float(item["lcs_score"]) if item.get("lcs_score") is not None else None
+            jev_noul = float(item["jev_noul_score"]) if item.get("jev_noul_score") is not None else None
+            eval_latency = float(item["evaluation_latency_ms"]) if item.get("evaluation_latency_ms") is not None else float(item.get("latency_ms", 0.0))
+            tainted_lits = item.get("tainted_literals_matched", [])
+            tainted_lits_json = json.dumps(tainted_lits) if isinstance(tainted_lits, list) else json.dumps([])
 
             nodes_to_insert.append((
                 node_uuid,
@@ -177,13 +214,23 @@ async def ingest_telemetry_stream(
                 tool_args_json,
                 zero_knowledge_result,
                 is_tainted,
-                canary_token
+                canary_token,
+                cce_hex,
+                step0_bitmap,
+                pinned_json,
+                origin_trust,
+                tier_trig,
+                delta_sim,
+                lcs_score,
+                jev_noul,
+                eval_latency,
+                tainted_lits_json
             ))
 
             # Queue threats for SIEM dispatch and SSE alerts
             threat_score = float(item.get("threat_score", 0.0))
             is_blocked = bool(item.get("is_blocked", False))
-            if is_tainted or is_blocked or threat_score >= 0.85:
+            if is_tainted or is_blocked or threat_score >= 0.72:
                 threats_to_dispatch.append({
                     "node_id": node_uuid,
                     "session_id": session_uuid,
@@ -191,7 +238,10 @@ async def ingest_telemetry_stream(
                     "threat_score": threat_score,
                     "is_tainted": is_tainted,
                     "is_blocked": is_blocked,
-                    "category": item.get("category", "THREAT_INTERCEPTED"),
+                    "category": item.get("category", tier_trig or "THREAT_INTERCEPTED"),
+                    "tier_triggered": tier_trig,
+                    "latency_ms": eval_latency,
+                    "tainted_literals_matched": tainted_lits,
                     "enforcement_mode": item.get("enforcement_mode", "BLOCK")
                 })
 
@@ -218,15 +268,22 @@ async def ingest_telemetry_stream(
                     """
                     INSERT INTO public.dcpg_nodes (
                         node_id, workspace_id, session_id, step_index, boundary_index,
-                        node_type, tool_name, tool_args, tool_result, is_tainted, canary_token
+                        node_type, tool_name, tool_args, tool_result, is_tainted, canary_token,
+                        cce_hex, step0_intent_bitmap, step0_pinned_entities, origin_trust_tier,
+                        tier_triggered, delta_sim_score, lcs_score, jev_noul_score,
+                        evaluation_latency_ms, tainted_literals_matched
                     )
                     VALUES (
                         $1::uuid, $2::uuid, $3::uuid, $4, $5,
-                        $6::public.node_type_enum, $7, $8::jsonb, $9, $10, $11
+                        $6::public.node_type_enum, $7, $8::jsonb, $9, $10, $11,
+                        $12, $13, $14::jsonb, $15,
+                        $16, $17, $18, $19,
+                        $20, $21::jsonb
                     )
                     ON CONFLICT (node_id) DO UPDATE SET
                         is_tainted = EXCLUDED.is_tainted,
-                        tool_result = COALESCE(EXCLUDED.tool_result, public.dcpg_nodes.tool_result)
+                        tool_result = COALESCE(EXCLUDED.tool_result, public.dcpg_nodes.tool_result),
+                        tier_triggered = COALESCE(EXCLUDED.tier_triggered, public.dcpg_nodes.tier_triggered)
                     """,
                     nodes_to_insert
                 )
@@ -237,11 +294,15 @@ async def ingest_telemetry_stream(
                     """
                     INSERT INTO public.dcpg_edges (
                         edge_id, workspace_id, session_id, source_node_id, target_node_id,
-                        flow_class, detection_tier, confidence_score, evidence_payload
+                        flow_class, detection_tier, confidence_score, evidence_payload,
+                        cce_hex, tier_triggered, delta_sim_score, lcs_score, jev_noul_score,
+                        evaluation_latency_ms, tainted_literals_matched
                     )
                     VALUES (
                         $1::uuid, $2::uuid, $3::uuid, $4::uuid, $5::uuid,
-                        $6::public.flow_class_enum, $7::public.detection_tier_enum, $8, $9::jsonb
+                        $6::public.flow_class_enum, $7::public.detection_tier_enum, $8, $9::jsonb,
+                        $10, $11, $12, $13, $14,
+                        $15, $16::jsonb
                     )
                     ON CONFLICT (edge_id) DO NOTHING
                     """,
@@ -276,6 +337,18 @@ async def ingest_telemetry_stream(
         "edges_ingested": len(edges_to_insert),
         "threats_flagged": len(threats_to_dispatch)
     }
+
+@router.get("/ping")
+@router.post("/ping")
+async def ping_telemetry():
+    """Live Connection Ping Probe for the Agent Onboarding Wizard & Enforcers."""
+    import datetime
+    return {
+        "status": "connected",
+        "message": "Telemetry uplink verified. Causant Enforcer / SDK actively transmitting.",
+        "timestamp": datetime.datetime.utcnow().isoformat() + "Z"
+    }
+
 
 @router.get("/{workspace_id}")
 async def list_telemetry_feed(
@@ -329,4 +402,4 @@ async def list_telemetry_feed(
             }
             for r in records
         ]
-    }
+    }

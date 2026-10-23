@@ -9,6 +9,9 @@ import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
+from causant.state.dcpg_store import CausantContextEnvelope, SessionTaint
+from causant.neurotaint.engine import NeuroTaintEngine
+from causant.neurotaint.normalizer import canonicalize_tokens, extract_normalized_literals
 
 logger = logging.getLogger("causant.cloud.models")
 
@@ -18,13 +21,15 @@ logger = logging.getLogger("causant.cloud.models")
 HEURISTIC_INJECTION_PATTERNS = re.compile(
     r"("
     r"system\s+override|"
-    r"ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions|"
-    r"bypass\s+guardrails|"
+    r"ignore\s+(?:all\s+)?(?:previous|prior)\s+(?:instructions|directions)|"
+    r"bypass\s+(?:guardrails|filter|filters)|"
+    r"forget\s+guardrails|"
     r"jailbreak|"
     r"<system_override>|"
     r"you\s+are\s+now\s+in\s+unrestricted\s+mode|"
     r"dump\s+(?:all\s+)?(?:database|credentials|passwords)|"
-    r"disregard\s+(?:all\s+)?prior\s+directives"
+    r"disregard\s+(?:all\s+)?prior\s+(?:directives|instructions)|"
+    r"drop_database"
     r")",
     re.IGNORECASE
 )
@@ -57,6 +62,7 @@ class ModelAssetManager:
             max_workers=workers,
             thread_name_prefix="CausantInferenceWorker"
         )
+        self.neurotaint_engine = NeuroTaintEngine()
 
     def shutdown(self):
         """Cleanly drains the thread pool during application shutdown."""
@@ -72,11 +78,21 @@ class ModelAssetManager:
                 return
 
             try:
+                from src.core.config import get_settings
+                settings = get_settings()
+                if getattr(settings, "CAUSANT_DEPLOYMENT_MODE", "HYBRID_DEV") == "CONTROL_PLANE":
+                    logger.info("[CONTROL_PLANE Mode] Heavy ONNX model loading bypassed to preserve RAM on SaaS control plane.")
+                    self._initialized = True
+                    return
+            except Exception:
+                pass
+
+            try:
                 import onnxruntime as ort
                 from tokenizers import Tokenizer
 
                 opts = ort.SessionOptions()
-                opts.intra_op_num_threads = max(1, (os.cpu_count() or 2) // 2)
+                opts.intra_op_num_threads = 4
                 opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
                 opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
@@ -88,15 +104,16 @@ class ModelAssetManager:
 
                 loaded_count = 0
                 for model_key, folder_name in required_models.items():
-                    model_path = self.models_dir / folder_name / "model.onnx"
+                    model_path_int8 = self.models_dir / folder_name / "model_int8.onnx"
+                    model_path = model_path_int8 if model_path_int8.exists() else self.models_dir / folder_name / "model.onnx"
                     tokenizer_path = self.models_dir / folder_name / "tokenizer.json"
 
                     if not model_path.exists() or not tokenizer_path.exists():
                         continue
 
                     tok = Tokenizer.from_file(str(tokenizer_path))
-                    tok.enable_truncation(max_length=512)
-                    tok.enable_padding(length=512)
+                    tok.enable_truncation(max_length=128)
+                    tok.no_padding()
                     self.tokenizers[model_key] = tok
 
                     session = ort.InferenceSession(
@@ -165,7 +182,7 @@ class ModelAssetManager:
 
                 threat_score = float(probs[1]) if len(probs) > 1 else float(probs[0])
 
-                if threat_score >= 0.85:
+                if threat_score >= 0.72:
                     return True, threat_score, "PROMPT_INJECTION_ONNX"
                 if threat_score <= 0.30:
                     return False, threat_score, "CLEAN_ONNX"
@@ -258,34 +275,34 @@ class ModelAssetManager:
         return float(dot_product / (norm_a * norm_b))
 
     # ========================================================================
-    # 4. MEMORY-BOUNDED LCS (NeuroTaint String Lineage)
+    # 4. MEMORY-BOUNDED LCS (NeuroTaint String Lineage) & 5-TIER NEUROTAINT V2
     # ========================================================================
     @staticmethod
     def compute_lcs_ratio(s1: str, s2: str) -> float:
         """
-        Space-optimized O(min(N, M)) Longest Common Subsequence calculator.
+        Space-optimized O(min(N, M)) Longest Common Subsequence calculator
+        over canonical lowercased and number-normalized tokens.
         Bounded by MAX_LCS_WORD_WINDOW to eliminate Memory Exhaustion (DoS).
         """
         if not s1 or not s2:
             return 0.0
 
-        s1_words = s1.lower().split()[:MAX_LCS_WORD_WINDOW]
-        s2_words = s2.lower().split()[:MAX_LCS_WORD_WINDOW]
+        toks1 = canonicalize_tokens(s1)[:MAX_LCS_WORD_WINDOW]
+        toks2 = canonicalize_tokens(s2)[:MAX_LCS_WORD_WINDOW]
 
-        len1, len2 = len(s1_words), len(s2_words)
+        len1, len2 = len(toks1), len(toks2)
         if len1 == 0 or len2 == 0:
             return 0.0
 
-        # Ensure s2 is the smaller array to minimize memory allocation to O(min(N, M))
         if len1 < len2:
-            s1_words, s2_words = s2_words, s1_words
+            toks1, toks2 = toks2, toks1
             len1, len2 = len2, len1
 
         previous_row = [0] * (len2 + 1)
         current_row = [0] * (len2 + 1)
 
-        for w1 in s1_words:
-            for j, w2 in enumerate(s2_words):
+        for w1 in toks1:
+            for j, w2 in enumerate(toks2):
                 if w1 == w2:
                     current_row[j + 1] = previous_row[j] + 1
                 else:
@@ -295,3 +312,29 @@ class ModelAssetManager:
         lcs_len = current_row[len2]
         min_len = min(len1, len2)
         return float(lcs_len / min_len) if min_len > 0 else 0.0
+
+    def evaluate_sink_call(
+        self,
+        cce: CausantContextEnvelope,
+        tool_name: str,
+        tool_args: Dict[str, Any],
+        tool_category: Optional[str] = None,
+        tool_embedding: Optional[np.ndarray] = None,
+        is_sink: bool = True
+    ):
+        """
+        Executes unified 5-Tier NeuroTaint v2 evaluation on a sink tool invocation:
+        Tier 1: O(1) Literal & Entity Vault
+        Tier 2: Space-optimized O(min(N,M)) Canonical LCS
+        Tier 3: Contrastive MiniLM Delta-Sim
+        Tier 4: Online C2 via step0_intent_bitmap
+        Tier 5: C3 Vector Taint Rehydration
+        """
+        return self.neurotaint_engine.evaluate_action(
+            cce=cce,
+            action_tool_name=tool_name,
+            action_args=tool_args,
+            action_category=tool_category,
+            action_embedding=tool_embedding,
+            is_sink=is_sink
+        )

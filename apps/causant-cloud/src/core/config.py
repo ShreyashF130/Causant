@@ -7,15 +7,21 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 ENV_PATH = os.path.join(PROJECT_ROOT, ".env")
 
+from typing import Literal, Optional
+
 class Settings(BaseSettings):
-    SUPABASE_DB_URL: str
-    SUPABASE_URL: str  # Required for the JWKS ECC Public Key fetcher
+    CAUSANT_DEPLOYMENT_MODE: Literal["ENFORCER", "CONTROL_PLANE", "HYBRID_DEV"] = "HYBRID_DEV"
+    CONTROL_PLANE_URL: str = "http://localhost:8000"
+    CONTROL_PLANE_API_KEY: Optional[str] = None
+
+    SUPABASE_DB_URL: Optional[str] = None
+    SUPABASE_URL: Optional[str] = None  # Required for the JWKS ECC Public Key fetcher
     
-    PROJECT_NAME: str = "Causant Telemetry Gateway"
+    PROJECT_NAME: str = "Causant Enterprise Gateway"
     API_V1_STR: str = "/v1"
     
-    STRIPE_SECRET_KEY: str | None = None
-    STRIPE_WEBHOOK_SECRET: str | None = None
+    STRIPE_SECRET_KEY: Optional[str] = None
+    STRIPE_WEBHOOK_SECRET: Optional[str] = None
 
     # Hardcode the absolute path so it never fails regardless of execution directory
     model_config = SettingsConfigDict(env_file=ENV_PATH, env_file_encoding="utf-8", extra="ignore")
