@@ -1,13 +1,12 @@
 import os
 from functools import lru_cache
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from typing import Literal, Optional
 
 # Dynamically resolve the absolute path to the project root
 # __file__ is src/core/config.py -> go up two directories to reach apps/causant-cloud
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 ENV_PATH = os.path.join(PROJECT_ROOT, ".env")
-
-from typing import Literal, Optional
 
 class Settings(BaseSettings):
     CAUSANT_DEPLOYMENT_MODE: Literal["ENFORCER", "CONTROL_PLANE", "HYBRID_DEV"] = "HYBRID_DEV"
@@ -16,6 +15,8 @@ class Settings(BaseSettings):
 
     SUPABASE_DB_URL: Optional[str] = None
     SUPABASE_URL: Optional[str] = None  # Required for the JWKS ECC Public Key fetcher
+    SUPABASE_SERVICE_ROLE_KEY: Optional[str] = None
+    SUPABASE_ANON_KEY: Optional[str] = None
     
     PROJECT_NAME: str = "Causant Enterprise Gateway"
     API_V1_STR: str = "/v1"

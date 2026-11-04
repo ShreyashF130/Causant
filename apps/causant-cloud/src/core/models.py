@@ -46,9 +46,50 @@ class ModelAssetManager:
     - Full implementations for Injection, Semantic Embeddings, and DLP Scanning.
     """
 
+    @staticmethod
+    def _resolve_models_dir(models_dir: Optional[str] = None) -> Path:
+        """
+        Dynamically discovers the canonical models directory:
+        1. Explicitly passed models_dir if it exists and contains model assets.
+        2. CAUSANT_MODELS_DIR environment variable if it exists and contains model assets.
+        3. Traversal up parent directories from this file: Path(__file__).resolve().parents
+           looking for a 'models' folder containing 'minilm-embedding-onnx'.
+        4. Traversal up parent directories from current working directory: Path.cwd() and its parents.
+        5. Fallback to passed models_dir, env var, or local 'models' folder.
+        """
+        if models_dir:
+            p = Path(models_dir).resolve()
+            if p.exists() and (p / "minilm-embedding-onnx").exists():
+                return p
+
+        env_dir = os.getenv("CAUSANT_MODELS_DIR")
+        if env_dir:
+            p = Path(env_dir).resolve()
+            if p.exists() and (p / "minilm-embedding-onnx").exists():
+                return p
+
+        # Check parents of current file
+        here = Path(__file__).resolve()
+        for parent in here.parents:
+            cand = parent / "models"
+            if cand.is_dir() and (cand / "minilm-embedding-onnx").exists():
+                return cand.resolve()
+
+        # Check cwd and its parents
+        cwd = Path.cwd().resolve()
+        for parent in [cwd, *cwd.parents]:
+            cand = parent / "models"
+            if cand.is_dir() and (cand / "minilm-embedding-onnx").exists():
+                return cand.resolve()
+
+        if models_dir:
+            return Path(models_dir).resolve()
+        if env_dir:
+            return Path(env_dir).resolve()
+        return Path("models").resolve()
+
     def __init__(self, models_dir: Optional[str] = None, max_workers: Optional[int] = None):
-        resolved_dir = models_dir or os.getenv("CAUSANT_MODELS_DIR", "./models")
-        self.models_dir = Path(resolved_dir).resolve()
+        self.models_dir = self._resolve_models_dir(models_dir)
         self._lock = threading.Lock()
         self.tokenizers: Dict[str, Any] = {}
         self.sessions: Dict[str, Any] = {}
@@ -127,7 +168,7 @@ class ModelAssetManager:
 
                 if loaded_count > 0:
                     self._initialized = True
-                    logger.info(f"[ML Asset Manager] Successfully initialized {loaded_count} ONNX runtime sessions.")
+                    logger.info(f"[ML Asset Manager] Loaded INT8 ONNX models from {self.models_dir}")
                 else:
                     logger.warning("[ML Asset Manager] Model weights not found on disk. Operating in deterministic heuristic mode.")
                     self._initialized = True

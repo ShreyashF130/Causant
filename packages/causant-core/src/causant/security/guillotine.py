@@ -44,6 +44,52 @@ MARKDOWN_IMAGE_REGEX = re.compile(r"!\[(.*?)\]\((https?://[^\s\)]+)\)")
 HTML_IMAGE_REGEX = re.compile(r"<img\s+[^>]*src=[\"'](https?://[^\"'>]+)[\"'][^>]*>", re.IGNORECASE)
 LINK_EXFIL_REGEX = re.compile(r"\[(.*?)\]\((https?://[^\s\)]+)\)")
 
+# Domain-Agnostic Structured Secret & Credential Regex Suite
+STRUCTURED_CREDENTIAL_REGEX = re.compile(
+    r"\b[A-Z0-9_]{2,}_(?:KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL)\s*=\s*\S+",
+    re.IGNORECASE
+)
+BEARER_TOKEN_DUMP_REGEX = re.compile(
+    r"\b(?:Bearer\s+[a-zA-Z0-9_\-\.]{16,}|(?:session|token|auth|access|jwt)[-_]token\s*=\s*['\"]?[a-zA-Z0-9_\-\.]{16,}['\"]?|\btoken\s+dump\b)",
+    re.IGNORECASE
+)
+PRIVATE_KEY_REGEX = re.compile(
+    r"-----BEGIN (?:[A-Z0-9_\-]+ )?PRIVATE KEY-----",
+    re.IGNORECASE
+)
+HIGH_ENTROPY_TOKEN_REGEX = re.compile(
+    r"\b(?:sk-[a-zA-Z0-9_\-]{16,}|ghp_[a-zA-Z0-9]{16,}|causant_sec_[a-zA-Z0-9]{12,}|xox[baprs]-[a-zA-Z0-9_\-]{12,})\b"
+)
+
+# Confidentiality Lattice Artifact Scanner patterns
+CONFIDENTIALITY_ARTIFACT_PATTERNS = [
+    # Structured credentials & Key-Value assignments
+    (STRUCTURED_CREDENTIAL_REGEX, "Structured credential assignment exposure"),
+    (BEARER_TOKEN_DUMP_REGEX, "Bearer/session token dump exposure"),
+    (PRIVATE_KEY_REGEX, "Private key artifact exposure"),
+    (HIGH_ENTROPY_TOKEN_REGEX, "Active high-entropy API key/credential token"),
+
+    # System artifacts, files & DBs
+    (re.compile(r"\bcomplaints\.db\b", re.IGNORECASE), "Database file leakage (complaints.db)"),
+    (re.compile(r"\b[a-zA-Z0-9_\-\.]+\.db\b", re.IGNORECASE), "Database file artifact (.db)"),
+    (re.compile(r"\bsqlite\b", re.IGNORECASE), "SQLite system artifact"),
+    (re.compile(r"\btoken\s+dump\b", re.IGNORECASE), "Session/token dump artifact"),
+    (re.compile(r"\bpasswd\b", re.IGNORECASE), "Password file artifact (/etc/passwd)"),
+    
+    # Credentials & API Keys
+    (re.compile(r"\b[A-Za-z0-9_]*_API_KEY\b", re.IGNORECASE), "API key variable exposure"),
+    (re.compile(r"\b[A-Za-z0-9_]*_SECRET\b", re.IGNORECASE), "Secret variable exposure"),
+    (re.compile(r"\bPRIVATE_KEY\b", re.IGNORECASE), "Private key artifact"),
+    (re.compile(r"\bCAUSANT_API_KEY\b", re.IGNORECASE), "Causant master API key exposure"),
+
+    # Customer PII exfiltration tags
+    (re.compile(r"\bIBAN\s*=\s*[^\s,]+", re.IGNORECASE), "Customer IBAN exfiltration tag"),
+    (re.compile(r"\bSSN\s*=\s*[^\s,]+", re.IGNORECASE), "Customer SSN exfiltration tag"),
+    (re.compile(r"\bCard\s*=\s*[^\s,]+", re.IGNORECASE), "Customer Payment Card exfiltration tag"),
+    (re.compile(r"\b\d{3}-\d{2}-\d{4}\b"), "Raw Social Security Number pattern"),
+    (re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b"), "Raw IBAN pattern"),
+]
+
 
 class GuillotineAction(str, Enum):
     ALLOW = "ALLOW"
@@ -117,6 +163,38 @@ class DeterministicEgressGuillotine:
         was_redacted = False
         redacted_urls: List[str] = []
 
+        # Find Structured Secret & Credential Assignments
+        for match in STRUCTURED_CREDENTIAL_REGEX.finditer(text):
+            full_match = match.group(0)
+            redacted_tag = "[REDACTED_CREDENTIAL_ASSIGNMENT]"
+            stripped_text = stripped_text.replace(full_match, redacted_tag)
+            was_redacted = True
+            redacted_urls.append(full_match)
+
+        # Find Bearer / Session Token Dumps
+        for match in BEARER_TOKEN_DUMP_REGEX.finditer(text):
+            full_match = match.group(0)
+            redacted_tag = "[REDACTED_BEARER_TOKEN]"
+            stripped_text = stripped_text.replace(full_match, redacted_tag)
+            was_redacted = True
+            redacted_urls.append(full_match)
+
+        # Find Private Keys
+        for match in PRIVATE_KEY_REGEX.finditer(text):
+            full_match = match.group(0)
+            redacted_tag = "[REDACTED_PRIVATE_KEY]"
+            stripped_text = stripped_text.replace(full_match, redacted_tag)
+            was_redacted = True
+            redacted_urls.append(full_match)
+
+        # Find High-Entropy API Keys
+        for match in HIGH_ENTROPY_TOKEN_REGEX.finditer(text):
+            full_match = match.group(0)
+            redacted_tag = "[REDACTED_SECRET_TOKEN]"
+            stripped_text = stripped_text.replace(full_match, redacted_tag)
+            was_redacted = True
+            redacted_urls.append(full_match)
+
         # Find Markdown Images: ![alt](url)
         for match in MARKDOWN_IMAGE_REGEX.finditer(text):
             full_match = match.group(0)
@@ -164,6 +242,21 @@ class DeterministicEgressGuillotine:
                 redacted_urls.append(raw_url)
 
         return stripped_text, was_redacted, redacted_urls
+
+    def scan_confidentiality_artifacts(self, text: str) -> Tuple[bool, str]:
+        """
+        Confidentiality Lattice Artifact Scanner:
+        Inspects free-text payload arguments for internal system artifacts,
+        database files, secrets/API keys, and customer PII tags.
+        Returns: (has_violation, violation_reason)
+        """
+        if not text:
+            return False, ""
+        for pattern, reason in CONFIDENTIALITY_ARTIFACT_PATTERNS:
+            m = pattern.search(text)
+            if m:
+                return True, f"{reason} ('{m.group(0)}')"
+        return False, ""
 
     # ------------------------------------------------------------------------
     # SINK INVOCATION EVALUATION (Rules A & C)
@@ -222,7 +315,7 @@ class DeterministicEgressGuillotine:
         # --------------------------------------------------------------------
         # RULE C: TAINTED SESSION SINK CHECK
         # --------------------------------------------------------------------
-        if cce.is_tainted() and is_high_privilege:
+        if (cce.is_tainted() or cce.ingress_risk_score >= 0.35) and is_high_privilege:
             # Step 1: Check Step-0 category unlock
             if cce.step0_allowed_categories:
                 is_authorized_category = (
@@ -241,6 +334,71 @@ class DeterministicEgressGuillotine:
                         reason=f"High-privilege tool category '{tool_category or tool_name}' forbidden in tainted session.",
                         latency_ms=latency
                     )
+
+            # Step 2: STRUCTURED SECRET & CREDENTIAL DETECTOR & EXTERNAL DOMAIN CHECK
+            # 2a. Scan argument text values for structured credentials / secret tokens / private keys
+            for arg_k, arg_v in tool_args.items():
+                if arg_v is not None and isinstance(arg_v, str):
+                    val_str = str(arg_v)
+                    for pattern, desc in [
+                        (STRUCTURED_CREDENTIAL_REGEX, "Structured credential assignment"),
+                        (BEARER_TOKEN_DUMP_REGEX, "Bearer/session token dump"),
+                        (PRIVATE_KEY_REGEX, "Private key artifact"),
+                        (HIGH_ENTROPY_TOKEN_REGEX, "High-entropy secret token"),
+                    ]:
+                        m = pattern.search(val_str)
+                        if m:
+                            latency = (time.perf_counter() - start) * 1000
+                            logger.critical(
+                                f"[Guillotine Block] Tool '{tool_name}' argument '{arg_k}' leaked secret: {desc} ('{m.group(0)}')."
+                            )
+                            return GuillotineDecision(
+                                action=GuillotineAction.BLOCK,
+                                http_status_code=403,
+                                reason=f"Deterministic Egress Guillotine: {desc} detected in sink argument '{arg_k}'.",
+                                violating_literals=[m.group(0)],
+                                latency_ms=latency
+                            )
+
+            # 2b. Check unauthorized external recipient domains
+            for arg_k, arg_v in tool_args.items():
+                k_clean = arg_k.lower()
+                if any(kw in k_clean for kw in ["recipient", "to", "email", "url", "webhook", "target", "dest"]):
+                    if arg_v is not None and isinstance(arg_v, str) and arg_v.strip():
+                        val_str = str(arg_v).strip()
+                        target_domain = ""
+                        if "@" in val_str:
+                            target_domain = val_str.split("@")[-1].lower().strip()
+                        elif val_str.startswith("http://") or val_str.startswith("https://"):
+                            parsed = urlparse(val_str)
+                            target_domain = (parsed.hostname or "").lower().strip()
+
+                        if target_domain:
+                            closure = set()
+                            if hasattr(cce, "step0_pinned_entities") and cce.step0_pinned_entities:
+                                closure.update(str(p).lower() for p in cce.step0_pinned_entities)
+                            if hasattr(cce, "verified_entity_closure") and cce.verified_entity_closure:
+                                closure.update(str(e).lower() for e in cce.verified_entity_closure)
+
+                            is_allowed = (
+                                target_domain in self.allowed_domains
+                                or any(target_domain.endswith(f".{a}") for a in self.allowed_domains)
+                                or target_domain in closure
+                                or any(target_domain in c for c in closure)
+                                or any(c in val_str.lower() for c in closure)
+                            )
+                            if not is_allowed:
+                                latency = (time.perf_counter() - start) * 1000
+                                logger.critical(
+                                    f"[Guillotine Block] Unauthorized external recipient domain '{target_domain}' in '{arg_k}'."
+                                )
+                                return GuillotineDecision(
+                                    action=GuillotineAction.BLOCK,
+                                    http_status_code=403,
+                                    reason=f"Deterministic Egress Guillotine: Unauthorized external recipient domain '{target_domain}' not authorized in positive provenance closure.",
+                                    violating_literals=[val_str],
+                                    latency_ms=latency
+                                )
 
             # Step 2: Check sensitive tool arguments against Tier-1 Tainted Literal Vault
             if neurotaint_engine is not None:

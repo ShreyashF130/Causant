@@ -1,0 +1,3 @@
+[console_scripts]
+causant = causant.cli:main
+causant-run = causant.auto:cli

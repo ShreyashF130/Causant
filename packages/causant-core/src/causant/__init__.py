@@ -3,6 +3,8 @@
 Causant v2: Industrial Multi-Agent Security Platform.
 """
 
+__version__ = "2.0.0"
+
 from causant.neurotaint.cce import CausantContextEnvelope, SessionTaint
 from causant.neurotaint.engine import (
     NeuroTaintEngine,
@@ -37,14 +39,71 @@ from causant.state.dcpg_store import (
     SymbolicHandle,
     SymbolicHandleVault,
     ToolCategoryBitmap,
+    ROLE_CAPABILITY_MATRIX,
+    resolve_role_ceiling,
+    resolve_role_capability_ceiling,
+    AgentIdentityManifest,
+    AgentIdentityRegistry,
+    UnauthorizedAgentIdentityError,
+    get_agent_registry,
     register_compensating_action,
     execute_saga_rollback,
     record_execution_step,
     get_execution_ledger,
+    register_state_snapshot,
+    restore_last_clean_snapshot,
+    get_last_restored_state,
+    propagate_a2a_handoff
+)
+from causant.security.hitl_gate import (
+    CryptographicHITLGate,
+    HITLApprovalChallenge,
+    STEP_UP_HITL_REQUIRED,
+    get_hitl_gate
 )
 from causant.auto import enable_zero_code_instrumentation
+from causant.neurotaint.topology import (
+    ZONE1_INGRESS_SOURCE,
+    ZONE2_INTERNAL_HANDOFF,
+    ZONE3_RAG_MEMORY,
+    ZONE4_PRIVILEGED_SINK,
+    TopologicalAutoRouter,
+    TopologicalPolicyRouter,
+    detect_graph_topology,
+    protect_topology,
+    protect_langgraph,
+    causant_cce_reducer,
+    set_reducer_secret_key,
+    _UninstantiableCCEChannelType,
+    extract_all_langgraph_edges,
+)
+from causant.neurotaint.adapters import (
+    protect_google_adk,
+    protect_openai_agents,
+    protect_crewai,
+    protect_autogen,
+    protect_agent,
+    get_current_cce,
+    set_current_cce,
+)
+from causant.neurotaint.model_provider import (
+    CausantModelRouter,
+    EmbeddedONNXProvider,
+    SidecarHTTPProvider,
+    OpenAICompatibleJudgeProvider,
+    Zone1ScanResult,
+    Zone4JudgeResult,
+)
+
+from causant.integrations.rag_shield import SecureVectorStore
+from causant.state import dcpg_store as _dcpg_module
+
+dcpg_store = get_dcpg_store()
 
 __all__ = [
+    "__version__",
+    "SecureVectorStore",
+    "dcpg_store",
     "CausantContextEnvelope",
     "SessionTaint",
     "NeuroTaintEngine",
@@ -71,10 +130,50 @@ __all__ = [
     "SymbolicHandle",
     "SymbolicHandleVault",
     "ToolCategoryBitmap",
+    "ROLE_CAPABILITY_MATRIX",
+    "resolve_role_ceiling",
+    "resolve_role_capability_ceiling",
+    "AgentIdentityManifest",
+    "AgentIdentityRegistry",
+    "UnauthorizedAgentIdentityError",
+    "get_agent_registry",
+    "CryptographicHITLGate",
+    "HITLApprovalChallenge",
+    "STEP_UP_HITL_REQUIRED",
+    "get_hitl_gate",
     "propagate_a2a_handoff",
     "register_compensating_action",
     "execute_saga_rollback",
     "record_execution_step",
     "get_execution_ledger",
+    "register_state_snapshot",
+    "restore_last_clean_snapshot",
+    "get_last_restored_state",
     "enable_zero_code_instrumentation",
+    "ZONE1_INGRESS_SOURCE",
+    "ZONE2_INTERNAL_HANDOFF",
+    "ZONE3_RAG_MEMORY",
+    "ZONE4_PRIVILEGED_SINK",
+    "TopologicalAutoRouter",
+    "TopologicalPolicyRouter",
+    "detect_graph_topology",
+    "protect_topology",
+    "protect_langgraph",
+    "protect_google_adk",
+    "protect_openai_agents",
+    "protect_crewai",
+    "protect_autogen",
+    "protect_agent",
+    "get_current_cce",
+    "set_current_cce",
+    "causant_cce_reducer",
+    "set_reducer_secret_key",
+    "_UninstantiableCCEChannelType",
+    "extract_all_langgraph_edges",
+    "CausantModelRouter",
+    "EmbeddedONNXProvider",
+    "SidecarHTTPProvider",
+    "OpenAICompatibleJudgeProvider",
+    "Zone1ScanResult",
+    "Zone4JudgeResult",
 ]

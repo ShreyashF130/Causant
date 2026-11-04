@@ -141,6 +141,7 @@ class ZeroKnowledgeTelemetryShipper:
                 "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json"
             },
+            trust_env=False,
             timeout=5.0
         )
         self._worker_task = asyncio.create_task(self._flush_loop())

@@ -8,7 +8,13 @@ logger = logging.getLogger("causant.rate_limiter")
 
 # 1. Distributed Redis Pool
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
-redis_client = redis.from_url(REDIS_URL, encoding="utf-8", decode_responses=True)
+redis_client = redis.from_url(
+    REDIS_URL,
+    encoding="utf-8",
+    decode_responses=True,
+    socket_connect_timeout=0.2,
+    socket_timeout=0.2
+)
 
 # 2. Atomic Lua Token Bucket Script
 # Executes in a single tick inside Redis. Impervious to race conditions across workers.
@@ -45,6 +51,8 @@ else
 end
 """
 
+from typing import Dict, Tuple
+
 class DistributedRateLimiter:
     def __init__(self):
         self.tier_limits = {
@@ -52,37 +60,68 @@ class DistributedRateLimiter:
             "PRO": {"capacity": 1200, "rate": 20.0},      # 1200 req/min
             "ENTERPRISE": {"capacity": 6000, "rate": 100.0} # 6000 req/min
         }
-        # Pre-load the script into Redis memory for maximum performance
-        self.script = redis_client.register_script(TOKEN_BUCKET_LUA)
+        # In dev mode or without configured remote Redis, default to zero-latency in-memory bucket
+        is_dev = os.getenv("CAUSANT_ENV", "dev") == "dev"
+        self._use_in_memory = is_dev or (not os.getenv("REDIS_URL"))
+        self._memory_buckets: Dict[str, Tuple[float, float]] = {}
+        try:
+            self.script = redis_client.register_script(TOKEN_BUCKET_LUA)
+        except Exception:
+            self.script = None
+            self._use_in_memory = True
+
+    def _check_in_memory(self, client_id: str, capacity: float, refill_rate: float, now: float) -> bool:
+        bucket = self._memory_buckets.get(client_id)
+        if bucket is None:
+            last_tokens = capacity
+            last_refreshed = now
+        else:
+            last_tokens, last_refreshed = bucket
+
+        delta_time = max(0.0, now - last_refreshed)
+        current_tokens = min(capacity, last_tokens + (delta_time * refill_rate))
+
+        if current_tokens >= 1.0:
+            self._memory_buckets[client_id] = (current_tokens - 1.0, now)
+            if len(self._memory_buckets) > 10000:
+                self._memory_buckets = {k: v for k, v in self._memory_buckets.items() if (now - v[1]) < 3600}
+            return True
+        else:
+            self._memory_buckets[client_id] = (current_tokens, now)
+            return False
 
     async def check_rate_limit(self, client_id: str, plan_type: str = "FREE") -> bool:
         limits = self.tier_limits.get(plan_type, self.tier_limits["FREE"])
         now = time.time()
-        
+
+        if self._use_in_memory or not self.script:
+            return self._check_in_memory(client_id, limits["capacity"], limits["rate"], now)
+
         try:
-            # Execute the atomic Lua script
             result = await self.script(
                 keys=[f"rate_limit:{client_id}"],
                 args=[limits["capacity"], limits["rate"], now]
             )
             return bool(result)
-        except redis.RedisError as e:
-            logger.error(f"Redis rate limiter failure: {str(e)}. Failing OPEN.")
-            # In enterprise systems, if Redis drops, we fail OPEN (allow traffic) 
-            # to prevent a caching outage from taking down the entire data plane.
-            return True
+        except Exception as e:
+            self._use_in_memory = True
+            logger.info("Local Redis is offline; cleanly switched to high-performance in-memory token bucket rate limiter.")
+            return self._check_in_memory(client_id, limits["capacity"], limits["rate"], now)
+
 
 rate_limiter = DistributedRateLimiter()
 
 async def enforce_telemetry_rate_limit(request: Request):
     """FastAPI dependency for telemetry and ingestion routes."""
-    api_key = request.headers.get("X-Causant-Api-Key")
-    
+    api_key = request.headers.get("X-Causant-Api-Key") or request.headers.get("X-API-Key") or request.headers.get("x-api-key")
+    auth = request.headers.get("Authorization", "")
+    if not api_key and auth.startswith("Bearer cau_"):
+        api_key = auth[7:].strip()
+
     # Identify client safely
-    client_id = api_key[:16] if api_key else request.client.host
-    
-    # Defaulting to FREE tier limits prior to deeper DB validation
-    allowed = await rate_limiter.check_rate_limit(client_id, plan_type="FREE")
+    client_id = api_key[:16] if api_key else (request.client.host if request.client else "unknown")
+    plan = "PRO" if api_key else "FREE"
+    allowed = await rate_limiter.check_rate_limit(client_id, plan_type=plan)
     if not allowed:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,

@@ -1,4 +1,4 @@
-#  C:\Users\Shreyash\Causant\packages\causant-core\src\causant\integrations\mcp_shield.py
+# causant.integrations.mcp_shield
 """
 MCP (Model Context Protocol) Security Wrapper.
 Intercepts tool results and resource reads from MCP servers to prevent IPI payloads.

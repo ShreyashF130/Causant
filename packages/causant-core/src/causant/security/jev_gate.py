@@ -22,7 +22,10 @@ import logging
 import concurrent.futures
 from typing import Any, Dict, List, Optional, Tuple, Union
 import numpy as np
-import httpx
+try:
+    import httpx
+except ImportError:
+    httpx = None
 from pydantic import BaseModel, Field
 
 from causant.engine.model_manager import PyTorchFreeModelManager

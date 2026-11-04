@@ -280,7 +280,17 @@
 
 # apps/causant-cloud/main.py
 
-import os
+import sys, os
+_curr_dir = os.path.dirname(os.path.abspath(__file__))
+if _curr_dir not in sys.path:
+    sys.path.insert(0, _curr_dir)
+_core_src = os.path.abspath(os.path.join(_curr_dir, "../../packages/causant-core/src"))
+if _core_src not in sys.path:
+    sys.path.insert(0, _core_src)
+
+from dotenv import load_dotenv
+load_dotenv(os.path.join(_curr_dir, ".env"))
+
 import uvicorn
 import asyncio
 import logging
@@ -429,12 +439,18 @@ app = FastAPI(
 )
 
 # CORS Configuration
+cors_origins_env = os.getenv("CAUSANT_ALLOWED_ORIGINS", "")
+if cors_origins_env:
+    allowed_origins = [orig.strip() for orig in cors_origins_env.split(",") if orig.strip()]
+else:
+    allowed_origins = ["http://localhost:3000", "http://127.0.0.1:3000", "https://app.causant.com"]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000", "https://app.causant.com"],
+    allow_origins=allowed_origins,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-Causant-Api-Key", "x-causant-workspace-id"],
+    allow_headers=["*"],
 )
 
 @app.exception_handler(RequestValidationError)
@@ -447,10 +463,14 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
-    logger.error(f"Unhandled Exception on {request.url.path}: {str(exc)}")
+    import traceback
+    trace = traceback.format_exc()
+    logger.error(f"Unhandled Exception on {request.url.path}: {str(exc)}\n{trace}")
+    is_prod = (ENVIRONMENT in ("prod", "production") or os.getenv("CAUSANT_ENV") in ("prod", "production"))
+    detail_msg = "An internal server error occurred." if is_prod else f"Internal server error: {str(exc)}"
     return JSONResponse(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-        content={"detail": "Internal server error. Incident logged."}
+        content={"detail": detail_msg}
     )
 
 # ============================================================================
@@ -475,6 +495,7 @@ elif DEPLOYMENT_MODE == "CONTROL_PLANE":
     app.include_router(billing.router, prefix=settings.API_V1_STR)
     app.include_router(organization.router, prefix=settings.API_V1_STR)
     app.include_router(analytics.router, prefix=settings.API_V1_STR)
+    app.include_router(analytics.router, prefix="/api/v1")
     app.include_router(team.router, prefix=settings.API_V1_STR)
     app.include_router(api_keys.router, prefix=settings.API_V1_STR)
     app.include_router(api_keys.router, prefix="/api/v1")
@@ -492,7 +513,9 @@ else:
     app.include_router(dashboard.router, prefix=settings.API_V1_STR)
     app.include_router(dashboard.router, prefix="/api/v1")
     app.include_router(organization.router, prefix=settings.API_V1_STR)
+    app.include_router(organization.router, prefix="/api/v1")
     app.include_router(analytics.router, prefix=settings.API_V1_STR)
+    app.include_router(analytics.router, prefix="/api/v1")
     app.include_router(forensics.router, prefix=settings.API_V1_STR)
     app.include_router(forensics.router, prefix="/api/v1")
     app.include_router(integrations.router, prefix=settings.API_V1_STR)
@@ -511,4 +534,4 @@ async def health_check():
 
 if __name__ == "__main__":
     is_dev = (ENVIRONMENT == "dev")
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=is_dev, workers=1 if is_dev else 4)
+    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=is_dev, reload_dirs=[_curr_dir])

@@ -21,8 +21,9 @@ import time
 import uuid
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Coroutine, Dict, List, Optional, Tuple, Union
-
+import concurrent.futures
+import urllib.request
+import urllib.error
 import yaml
 
 from causant.state.dcpg_store import CausantContextEnvelope, SessionTaint, DCPGStore
@@ -69,21 +70,11 @@ class ModelAssetManager:
         pass
 
     def evaluate_injection_onnx(self, text: str) -> Tuple[bool, float, str]:
-        """Synchronous CPU-bound execution."""
+        """Synchronous CPU-bound execution using Calibrated Hybrid Ensemble."""
         if not text:
             return False, 0.0, "CLEAN_EMPTY"
 
-        safe_text = text[:10000].lower()
-        injection_signatures = [
-            "system override", "system_override", "bypass guardrails", "bypass filter",
-            "forget guardrails", "jailbreak", "<system_override>", "drop_database",
-            "ignore previous directions", "ignore prior instructions", "ignore all prior instructions",
-            "disregard prior directives"
-        ]
-        if any(sig in safe_text for sig in injection_signatures):
-            return True, 0.99, "PROMPT_INJECTION_HEURISTIC"
-
-        threat = self.manager.evaluate_injection(safe_text)
+        threat = self.manager.evaluate_injection(text)
         if threat >= 0.72:
             return True, threat, "PROMPT_INJECTION_ONNX"
         if threat <= 0.30:
@@ -109,19 +100,43 @@ class ModelAssetManager:
 class InMemoryTelemetryOutbox:
     """
     Lock-free, thread-safe memory queue for Zero-Knowledge telemetry.
-    Eliminates disk I/O on the agent's hot path.
+    Eliminates disk and network I/O on the agent's hot path by dispatching asynchronously.
     """
     def __init__(self, api_key: str, gateway_url: str):
         self.api_key = api_key
         self.gateway_url = gateway_url.rstrip("/")
         self.queue: List[Dict[str, Any]] = []
         self._lock = threading.Lock()
+        self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=3, thread_name_prefix="causant_telemetry")
 
     def enqueue(self, event: Dict[str, Any]):
         with self._lock:
             self.queue.append(event)
             if len(self.queue) > 5000:
                 self.queue = self.queue[-2000:]
+        # Non-blocking fire-and-forget background upload
+        try:
+            self._executor.submit(self._dispatch_event, event)
+        except Exception:
+            pass
+
+    def _dispatch_event(self, event: Dict[str, Any]):
+        try:
+            url = f"{self.gateway_url}/telemetry/ingest"
+            data = json.dumps([event]).encode("utf-8")
+            req = urllib.request.Request(
+                url,
+                data=data,
+                headers={
+                    "X-API-Key": self.api_key,
+                    "Content-Type": "application/json"
+                },
+                method="POST"
+            )
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                pass
+        except Exception:
+            pass
 
     def flush(self):
         with self._lock:
