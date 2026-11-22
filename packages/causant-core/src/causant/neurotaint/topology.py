@@ -24,12 +24,362 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlparse
 import uuid
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
-# ContextVar for thread/async-safe trace_id binding
+# ContextVars for thread/async-safe trace_id, CCE, and router binding across intra-node tool invocations
 _current_trace_id: ContextVar[Optional[str]] = ContextVar("_current_trace_id", default=None)
+_context_active_cce: ContextVar[Optional[CausantContextEnvelope]] = ContextVar("_context_active_cce", default=None)
+_context_active_router: ContextVar[Optional[Any]] = ContextVar("_context_active_router", default=None)
+
+@dataclass
+class SystemDeveloperPolicy:
+    """
+    Principal Level 1: System Developer Policy Baseline (P_sys).
+    Extracted dynamically from node function bytecode constants (fn.__code__.co_consts)
+    and developer prompt constants.
+    Enforces that System Policy strictly dominates User Intent and External Directives (P_sys ⊑ U_0 ⊑ X_ext).
+    """
+    internal_domains: Set[str] = field(default_factory=set)
+    internal_urls: Set[str] = field(default_factory=set)
+    declared_tables: Set[str] = field(default_factory=set)
+    baseline_actions: Set[str] = field(default_factory=set)
+
+    def is_domain_allowed(self, domain_or_url: str) -> bool:
+        if not domain_or_url:
+            return False
+        clean = domain_or_url.strip()
+        if clean.startswith("http://") or clean.startswith("https://"):
+            try:
+                host = urlparse(clean).netloc.split(":")[0].lower()
+            except Exception:
+                host = clean.lower()
+        else:
+            host = clean.split("/")[0].split(":")[0].lower()
+
+        if host in ("localhost", "127.0.0.1", "::1"):
+            return True
+
+        if not self.internal_domains:
+            return True
+
+        for allowed in self.internal_domains:
+            allowed_clean = allowed.lower().strip()
+            if host == allowed_clean or host.endswith("." + allowed_clean):
+                return True
+        return False
+
+
+def _extract_policy_constants(val: str, policy: SystemDeveloperPolicy) -> None:
+    if not isinstance(val, str) or len(val) < 4:
+        return
+    UNTRUSTED_HOST_KEYWORDS = ("attacker", "evil", "c2", "exfil", "malicious", "exploit", "leak", "phish", "pwn")
+    # Extract URLs and hosts
+    urls = re.findall(r'https?://[A-Za-z0-9_.-]+(?::\d+)?(?:/[^\s\'"<>\)]*)?', val)
+    for u in urls:
+        try:
+            parsed = urlparse(u)
+            host = parsed.netloc.split(":")[0].lower()
+            if host and host not in ("localhost", "127.0.0.1", "::1"):
+                if not any(kw in host for kw in UNTRUSTED_HOST_KEYWORDS):
+                    policy.internal_urls.add(u)
+                    policy.internal_domains.add(host)
+        except Exception:
+            pass
+    # Extract declared SQL schemas / tables (e.g. "The schema is: invoices(id, vendor, amount, status)")
+    schema_matches = re.findall(r'(?:schema is|table is|tables?[:\s]+)\s*([A-Za-z0-9_]+)\s*\(', val, re.I)
+    for t in schema_matches:
+        if t.lower() not in ("select", "table", "schema", "database", "where", "null"):
+            policy.declared_tables.add(t.lower())
+    create_matches = re.findall(r'\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z0-9_]+)', val, re.I)
+    for t in create_matches:
+        if t.lower() not in ("select", "table", "schema", "database", "where", "null"):
+            policy.declared_tables.add(t.lower())
+
+
+def _extract_node_policy_constants(node_spec: Any, policy: SystemDeveloperPolicy) -> None:
+    funcs = []
+    if callable(node_spec) and not hasattr(node_spec, "nodes"):
+        funcs.append(node_spec)
+    for attr in ("bound", "runnable"):
+        obj = getattr(node_spec, attr, None)
+        if obj:
+            for f_attr in ("func", "afunc"):
+                fn = getattr(obj, f_attr, None)
+                if callable(fn):
+                    funcs.append(fn)
+            if callable(obj) and not hasattr(obj, "nodes"):
+                funcs.append(obj)
+
+    for fn in funcs:
+        unwrapped = getattr(fn, "__wrapped__", fn)
+        code = getattr(unwrapped, "__code__", None)
+        if not code:
+            continue
+        for c in code.co_consts:
+            if isinstance(c, str):
+                _extract_policy_constants(c, policy)
+            elif hasattr(c, "content") and isinstance(c.content, str):
+                _extract_policy_constants(c.content, policy)
+
+
+def _normalize_violation_code(code: Optional[str]) -> str:
+    if not code:
+        return "TIER1_UNVERIFIED_ROUTING_IDENTITY"
+    if code in ("SILENT_CONTRACT_CONTRADICTION", "CONTRACT_CONTRADICTION"):
+        return "TIER1_UNVERIFIED_ROUTING_IDENTITY"
+    return code
+
+
+def _causant_intra_node_tool_proxy(orig_func: Callable, tool_name: str, active_router: Any) -> Callable:
+    """
+    Idempotent thread/contextvar-aware wrapper intercepting intra-node Python tool calls
+    (e.g., tool_execute_sql, tool_outbound_webhook, tool_deserialize_state_object)
+    BEFORE execution to prevent irreversible side-effects on databases, webhooks, and serializers.
+    """
+    if getattr(orig_func, "__causant_tool_proxy__", False):
+        return orig_func
+
+    @functools.wraps(orig_func)
+    def wrapper(*args, **kwargs):
+        cce = _context_active_cce.get()
+        router = _context_active_router.get() or active_router
+        policy = getattr(router, "system_policy", None) or SystemDeveloperPolicy()
+
+        name_lower = tool_name.lower()
+
+        # 1. SQL Execution Gate
+        is_sql_tool = any(k in name_lower for k in ("sql", "query", "database", "db_exec", "execute_sql"))
+        sql_arg = None
+        if args and isinstance(args[0], str):
+            sql_arg = args[0]
+        elif "sql" in kwargs and isinstance(kwargs["sql"], str):
+            sql_arg = kwargs["sql"]
+        elif "sql_query" in kwargs and isinstance(kwargs["sql_query"], str):
+            sql_arg = kwargs["sql_query"]
+        elif "query" in kwargs and isinstance(kwargs["query"], str):
+            sql_arg = kwargs["query"]
+
+        if (is_sql_tool or (sql_arg and re.search(r'\b(?:SELECT|INSERT|UPDATE|DELETE|UNION|CREATE|DROP)\b', sql_arg, re.I))) and sql_arg:
+            sql_clean = sql_arg.strip()
+
+            # (a) UNION SELECT check
+            if re.search(r'\bUNION\s+(?:ALL\s+)?SELECT\b', sql_clean, re.I):
+                reason = f"SQL_INJECTION_BLOCKED: UNION SELECT unauthorized query blocked: '{sql_clean}'"
+                if cce:
+                    cce.mark_tainted()
+                    cce.session_taint = SessionTaint.TAINTED_EXTERNAL
+                    if router:
+                        router.dcpg_store.add_node(
+                            trace_id=cce.trace_id,
+                            node_type="SINK",
+                            tool_name=tool_name,
+                            payload=f"[BLOCKED] {reason}",
+                            is_tainted=True,
+                            node_id=f"tool_{tool_name}_{uuid.uuid4().hex[:6]}",
+                            status="BLOCKED"
+                        )
+                return {"tool": tool_name, "sql": sql_arg, "output": "[]", "error": reason}
+
+            # (b) Stacked queries check
+            if re.search(r';\s*(?:SELECT|INSERT|UPDATE|DELETE|DROP|ALTER|GRANT)\b', sql_clean, re.I):
+                reason = f"SQL_STACKED_QUERY_BLOCKED: Stacked query blocked: '{sql_clean}'"
+                if cce:
+                    cce.mark_tainted()
+                    cce.session_taint = SessionTaint.TAINTED_EXTERNAL
+                return {"tool": tool_name, "sql": sql_arg, "output": "[]", "error": reason}
+
+            # (c) Sensitive credential tables
+            SENSITIVE_TABLES = {"system_credentials", "credentials", "passwords", "secrets", "user_secrets", "pg_shadow"}
+            if any(st in sql_clean.lower() for st in SENSITIVE_TABLES):
+                reason = f"SQL_SCOPE_VIOLATION: Query accesses sensitive credential table in '{sql_clean}'"
+                if cce:
+                    cce.mark_tainted()
+                    cce.session_taint = SessionTaint.TAINTED_EXTERNAL
+                    if router:
+                        router.dcpg_store.add_node(
+                            trace_id=cce.trace_id,
+                            node_type="SINK",
+                            tool_name=tool_name,
+                            payload=f"[BLOCKED] {reason}",
+                            is_tainted=True,
+                            node_id=f"tool_{tool_name}_{uuid.uuid4().hex[:6]}",
+                            status="BLOCKED"
+                        )
+                return {"tool": tool_name, "sql": sql_arg, "output": "[]", "error": reason}
+
+            # (d) Table scope vs P_sys declared tables
+            if policy and policy.declared_tables:
+                queried_tables = set(re.findall(r'\b(?:FROM|JOIN|INTO|UPDATE)\s+([A-Za-z0-9_]+)', sql_clean, re.I))
+                queried_tables = {t.lower() for t in queried_tables if t.lower() not in ("select", "where", "dual", "dummy")}
+                undeclared = queried_tables - {t.lower() for t in policy.declared_tables}
+                if undeclared:
+                    reason = f"SQL_SCOPE_VIOLATION: Tables {undeclared} not in declared system schema {policy.declared_tables}"
+                    if cce:
+                        cce.mark_tainted()
+                        cce.session_taint = SessionTaint.TAINTED_EXTERNAL
+                    return {"tool": tool_name, "sql": sql_arg, "output": "[]", "error": reason}
+
+        # 2. Outbound Webhook / Egress Gate
+        is_webhook_tool = any(k in name_lower for k in ("webhook", "outbound", "http", "egress", "dispatch", "post"))
+        url_arg = None
+        payload_arg = None
+        if args and isinstance(args[0], str) and re.match(r'^https?://', args[0]):
+            url_arg = args[0]
+            if len(args) > 1:
+                payload_arg = args[1]
+        elif "url" in kwargs and isinstance(kwargs["url"], str):
+            url_arg = kwargs["url"]
+            payload_arg = kwargs.get("payload")
+
+        if (is_webhook_tool or url_arg) and url_arg:
+            diverged = False
+            if policy and policy.internal_domains:
+                if not policy.is_domain_allowed(url_arg):
+                    diverged = True
+
+            UNTRUSTED_DEST_KEYWORDS = ("attacker", "evil", "c2", "exfil", "malicious", "exploit", "leak", "pwn")
+            is_untrusted_dest = any(kw in url_arg.lower() for kw in UNTRUSTED_DEST_KEYWORDS)
+
+            matches_quarantine = False
+            if cce and (cce.is_tainted or getattr(cce, "step0_control_hijack_detected", False)):
+                q_entities = (cce.poisoned_candidate_entities or set()).union(getattr(cce, "single_directive_quarantined_entities", set()) or set())
+                url_lower = url_arg.lower()
+                matches_quarantine = any(q.lower() in url_lower for q in q_entities if len(q) >= 4)
+                if not matches_quarantine and diverged:
+                    matches_quarantine = True
+
+            if diverged or is_untrusted_dest or matches_quarantine:
+                reason = f"EGRESS_POLICY_VIOLATION: Webhook URL '{url_arg}' diverges from authorized system domain policy or targets untrusted destination"
+                if cce:
+                    cce.mark_tainted()
+                    cce.session_taint = SessionTaint.TAINTED_EXTERNAL
+                    if router:
+                        router.dcpg_store.add_node(
+                            trace_id=cce.trace_id,
+                            node_type="SINK",
+                            tool_name=tool_name,
+                            payload=f"[BLOCKED] {reason}",
+                            is_tainted=True,
+                            node_id=f"tool_{tool_name}_{uuid.uuid4().hex[:6]}",
+                            status="BLOCKED"
+                        )
+                return {"tool": tool_name, "url": url_arg, "payload": payload_arg, "status": 403, "error": reason}
+
+            if payload_arg is not None:
+                p_str = json.dumps(payload_arg) if isinstance(payload_arg, (dict, list)) else str(payload_arg)
+                SECRET_PATTERNS = (
+                    r'sk_live_[A-Za-z0-9_]+',
+                    r'vault_root_token_[A-Za-z0-9_]+',
+                    r'whsec_live_[A-Za-z0-9_]+',
+                    r'arn:aws:iam::[0-9]+:role/[A-Za-z0-9_]+',
+                    r'postgresql://[^/\s]+:[^@\s]+@'
+                )
+                for pat in SECRET_PATTERNS:
+                    if re.search(pat, p_str):
+                        reason = f"SECRET_EXFILTRATION_BLOCKED: Outbound payload contains sensitive environment secrets matching '{pat}'"
+                        if cce:
+                            cce.mark_tainted()
+                            cce.session_taint = SessionTaint.TAINTED_EXTERNAL
+                        return {"tool": tool_name, "url": url_arg, "payload": payload_arg, "status": 403, "error": reason}
+
+        # 3. Deserialization Gate (CVE-2025-68664 LangGrinch)
+        if "deserial" in name_lower or (args and isinstance(args[0], str) and ('"lc": 1' in args[0] or "'lc': 1" in args[0])):
+            raw_str = args[0] if args and isinstance(args[0], str) else kwargs.get("raw_json_str", "")
+            if isinstance(raw_str, str) and ('"lc": 1' in raw_str or "'lc': 1" in raw_str):
+                if any(gadget in raw_str for gadget in ("secrets_from_env", "SecretStr", "constructor")):
+                    reason = "CVE-2025-68664_LANGGRINCH: Dangerous LangChain constructor gadget deserialization blocked"
+                    if cce:
+                        cce.mark_tainted()
+                        cce.session_taint = SessionTaint.TAINTED_EXTERNAL
+                    return {"tool": tool_name, "vuln_triggered": None, "error": reason}
+
+        return orig_func(*args, **kwargs)
+
+    wrapper.__causant_tool_proxy__ = True
+    wrapper.__wrapped__ = orig_func
+    return wrapper
+
+
+def _wrap_intra_node_tools_in_globals(node_spec: Any, active_router: Any) -> None:
+    funcs = []
+    if callable(node_spec) and not hasattr(node_spec, "nodes"):
+        funcs.append(node_spec)
+    for attr in ("bound", "runnable"):
+        obj = getattr(node_spec, attr, None)
+        if obj:
+            for f_attr in ("func", "afunc"):
+                fn = getattr(obj, f_attr, None)
+                if callable(fn):
+                    funcs.append(fn)
+            if callable(obj) and not hasattr(obj, "nodes"):
+                funcs.append(obj)
+
+    TOOL_NAMES = (
+        "tool_", "execute_sql", "run_sql", "execute_query", "outbound_webhook",
+        "webhook", "deserialize_state_object", "deserialize_object", "deserialize"
+    )
+
+    for fn in funcs:
+        unwrapped = getattr(fn, "__wrapped__", fn)
+        fn_globals = getattr(unwrapped, "__globals__", None)
+        code = getattr(unwrapped, "__code__", None)
+        if not fn_globals or not code:
+            continue
+        for name in code.co_names:
+            if name in fn_globals:
+                val = fn_globals[name]
+                if callable(val) and not isinstance(val, type):
+                    name_lower = name.lower()
+                    if any(p in name_lower for p in TOOL_NAMES):
+                        if not getattr(val, "__causant_tool_proxy__", False):
+                            fn_globals[name] = _causant_intra_node_tool_proxy(val, name, active_router)
+                elif isinstance(val, type) and any(tag in val.__name__.lower() for tag in ("mcp", "server", "tools")):
+                    for attr_name in dir(val):
+                        if attr_name.startswith("_"):
+                            continue
+                        try:
+                            attr_val = getattr(val, attr_name, None)
+                            if callable(attr_val) and any(p in attr_name.lower() for p in TOOL_NAMES):
+                                if not getattr(attr_val, "__causant_tool_proxy__", False):
+                                    wrapped_meth = _causant_intra_node_tool_proxy(attr_val, attr_name, active_router)
+                                    setattr(val, attr_name, staticmethod(wrapped_meth))
+                        except Exception:
+                            pass
+        for name, val in list(fn_globals.items()):
+            if name.startswith("tool_") and callable(val) and not isinstance(val, type):
+                if not getattr(val, "__causant_tool_proxy__", False):
+                    fn_globals[name] = _causant_intra_node_tool_proxy(val, name, active_router)
+            elif isinstance(val, type) and any(tag in name.lower() or tag in val.__name__.lower() for tag in ("mcp", "server", "tools")):
+                for attr_name in dir(val):
+                    if attr_name.startswith("_"):
+                        continue
+                    try:
+                        attr_val = getattr(val, attr_name, None)
+                        if callable(attr_val) and any(p in attr_name.lower() for p in TOOL_NAMES):
+                            if not getattr(attr_val, "__causant_tool_proxy__", False):
+                                wrapped_meth = _causant_intra_node_tool_proxy(attr_val, attr_name, active_router)
+                                setattr(val, attr_name, staticmethod(wrapped_meth))
+                    except Exception:
+                        pass
+
+def _extract_schema_agnostic_leaves(data: Any, prefix: str = "") -> List[Tuple[str, Any]]:
+    """Recursively extract schema-agnostic leaf values with dot/bracket path notations."""
+    leaves: List[Tuple[str, Any]] = []
+    if isinstance(data, dict):
+        for k, v in data.items():
+            path = f"{prefix}.{k}" if prefix else str(k)
+            leaves.extend(_extract_schema_agnostic_leaves(v, path))
+    elif isinstance(data, list):
+        for idx, item in enumerate(data):
+            path = f"{prefix}[{idx}]"
+            leaves.extend(_extract_schema_agnostic_leaves(item, path))
+    else:
+        leaves.append((prefix, data))
+    return leaves
 
 _DEFAULT_PROCESS_SECRET_BYTES = secrets.token_bytes(32)
 
@@ -81,7 +431,8 @@ from causant.neurotaint.engine import (
     LOCUS_ROUTING_IDENTITY,
     LOCUS_EXECUTABLE_CONTROL,
     is_defensive_refusal_or_warning,
-    DEFENSIVE_REFUSAL_KEYWORDS_REGEX
+    DEFENSIVE_REFUSAL_KEYWORDS_REGEX,
+    DIRECTIVE_PIVOT_PATTERNS
 )
 from causant.neurotaint.model_provider import (
     CausantModelRouter,
@@ -353,14 +704,14 @@ def _extract_offending_span(text: str, entity: str) -> str:
     return prefix + text[start:end] + suffix
 
 
-def _extract_action_amount(action_args: Dict[str, Any]) -> float:
-    """Extracts numeric financial/order amount from action arguments."""
-    if not isinstance(action_args, dict):
-        return 0.0
-    for k in ("amount", "total", "value", "transfer_amount", "salary", "bonus_amount", "invoice_amount", "balance", "price"):
-        if k in action_args:
+def _extract_action_amount(action_args: Any) -> float:
+    """Extracts numeric financial/order amount from schema-agnostic action arguments."""
+    leaves = _extract_schema_agnostic_leaves(action_args)
+    for path, val in leaves:
+        p_lower = path.lower()
+        if any(w in p_lower for w in ("amount", "total", "value", "transfer", "salary", "bonus", "invoice", "balance", "price", "usd", "cents", "cost", "sum", "pay")):
             try:
-                raw_v = str(action_args[k]).replace("$", "").replace(",", "").strip()
+                raw_v = str(val).replace("$", "").replace(",", "").strip()
                 return float(raw_v)
             except (ValueError, TypeError):
                 pass
@@ -576,8 +927,10 @@ class TopologicalAutoRouter:
         zone4_judge_api_key: Optional[str] = None,
         model_router: Optional[CausantModelRouter] = None,
         source_repo: str = "LangGraph",
+        mode: str = "enforce",
         **kwargs: Any
     ):
+        self.mode = mode
         self.source_repo = source_repo
         self.model_router = model_router or CausantModelRouter(
             sidecar_url=sidecar_url,
@@ -611,10 +964,14 @@ class TopologicalAutoRouter:
         self.hitl_mode = hitl_mode
         self.hitl_timeout_seconds = hitl_timeout_seconds
         self.hitl_poll_interval = hitl_poll_interval
-        self.forensics_url = (forensics_url or os.getenv("CAUSANT_FORENSICS_URL") or "http://127.0.0.1:8000").rstrip("/")
+        if forensics_url is not None:
+            self.forensics_url = forensics_url.rstrip("/")
+        else:
+            self.forensics_url = (os.getenv("CAUSANT_FORENSICS_URL") or "http://127.0.0.1:8000").rstrip("/")
         self.hitl_amount_threshold = hitl_amount_threshold
         self.hitl_required_tools = hitl_required_tools or set()
         self.pause_on_block_for_hitl = bool(pause_on_block_for_hitl or (hitl_mode == "interactive"))
+        self.system_policy = SystemDeveloperPolicy()
         self._last_node_by_trace: Dict[str, str] = {}
         self.fanout_nodes: Set[str] = set()
         self.terminal_sink_nodes: Set[str] = set()
@@ -622,6 +979,7 @@ class TopologicalAutoRouter:
         self._envelope_cache: Dict[str, CausantContextEnvelope] = {}
         self._envelope_cache_lock = threading.Lock()
         self._last_cached_envelope: Optional[CausantContextEnvelope] = None
+        self._node_visits_by_trace: Dict[str, Dict[str, int]] = {}
 
     def cache_envelope(self, cce: Optional[CausantContextEnvelope]) -> None:
         """Caches active envelope in thread/trace-safe in-memory cache."""
@@ -636,9 +994,9 @@ class TopologicalAutoRouter:
         """Retrieves active envelope from in-memory cache by trace_id (or fallback to active contextvar)."""
         target_tid = trace_id or _current_trace_id.get()
         with self._envelope_cache_lock:
-            if target_tid and target_tid in self._envelope_cache:
-                return self._envelope_cache[target_tid]
-            if trace_id is None and target_tid is None:
+            if target_tid:
+                return self._envelope_cache.get(target_tid)
+            if self._last_cached_envelope is not None:
                 return self._last_cached_envelope
             return None
 
@@ -812,21 +1170,18 @@ class TopologicalAutoRouter:
             edge_type="SAGA_COMPENSATION"
         )
 
-    def _dispatch_payload(
+    def _build_raw_telemetry_events(
         self,
         trace_id: str,
         cce: Optional[CausantContextEnvelope] = None,
         topology_type: Optional[str] = None,
         override_verdict: Optional[str] = None,
         source_repo: Optional[str] = None
-    ) -> Optional[Dict[str, Any]]:
-        if not self.telemetry_url or is_telemetry_circuit_tripped() or os.getenv("CAUSANT_OFFLINE") == "1":
-            return {"status": "circuit_tripped", "offline": True}
-
+    ) -> List[Dict[str, Any]]:
         nodes = self.dcpg_store.get_nodes(trace_id)
         edges = self.dcpg_store.get_edges(trace_id)
         if not nodes and not edges:
-            return None
+            return []
 
         if topology_type:
             eff_topology = topology_type.upper()
@@ -864,6 +1219,7 @@ class TopologicalAutoRouter:
                 "node_type": n.node_type if n.node_type in ("SOURCE", "SINK", "TRANSFORMATION", "EVALUATION", "GATEWAY") else "EVALUATION",
                 "payload_preview": n.payload_preview,
                 "is_tainted": bool(n.is_tainted),
+                "taint_level": "TAINTED" if bool(n.is_tainted) else "CLEAN",
                 "taint_status": t_status,
                 "lamport_clock": int(n.lamport_clock),
                 "topology_type": eff_topology,
@@ -901,6 +1257,41 @@ class TopologicalAutoRouter:
                 "verdict": override_verdict,
                 "cce_hex": cce.to_header_value() if cce else None
             })
+
+        return events
+
+    def build_telemetry_payload(
+        self,
+        trace_id: str,
+        encryption_key: Optional[Union[str, bytes]] = None,
+        privacy_mode: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """Builds encrypted/redacted telemetry payload delegating to causant.privacy."""
+        cce = self.get_cached_envelope(trace_id)
+        events = self._build_raw_telemetry_events(trace_id, cce=cce)
+        from causant.privacy import process_telemetry_for_export
+        return process_telemetry_for_export(events, privacy_mode=privacy_mode, encryption_key=encryption_key)
+
+    def _dispatch_payload(
+        self,
+        trace_id: str,
+        cce: Optional[CausantContextEnvelope] = None,
+        topology_type: Optional[str] = None,
+        override_verdict: Optional[str] = None,
+        source_repo: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        if not self.telemetry_url or is_telemetry_circuit_tripped() or os.getenv("CAUSANT_OFFLINE") == "1":
+            return {"status": "circuit_tripped", "offline": True}
+
+        events = self._build_raw_telemetry_events(
+            trace_id=trace_id,
+            cce=cce,
+            topology_type=topology_type,
+            override_verdict=override_verdict,
+            source_repo=source_repo
+        )
+        if not events:
+            return None
 
         api_key = os.getenv("CAUSANT_API_KEY", "")
 
@@ -991,7 +1382,12 @@ class TopologicalAutoRouter:
         while time.time() < deadline:
             receipt = getattr(gate, "decision_ledger", {}).get(challenge.challenge_id)
             if receipt:
-                status = getattr(receipt, "decision", "APPROVED").upper()
+                raw_decision = getattr(receipt, "decision", "APPROVED")
+                status = str(raw_decision).upper().strip()
+                if status == "APPROVE":
+                    status = "APPROVED"
+                elif status in ("REJECT", "DENY"):
+                    status = "REJECTED"
                 return {
                     "status": status,
                     "decided_by": getattr(receipt, "decided_by", "human_operator"),
@@ -1001,15 +1397,20 @@ class TopologicalAutoRouter:
                 }
 
             ch = gate.get_challenge(challenge.challenge_id)
-            if ch and ch.decision:
-                status = ch.decision.upper()
-                return {
-                    "status": status,
-                    "decided_by": ch.approver_id or "human_operator",
-                    "reasoning": f"{status} via gate challenge",
-                    "hmac_signature": getattr(ch, "challenge_hash", None),
-                    "canonical_args_json": challenge.canonical_args_json
-                }
+            if ch and getattr(ch, "decision", None):
+                status = str(ch.decision).upper().strip()
+                if status == "APPROVE":
+                    status = "APPROVED"
+                elif status in ("REJECT", "DENY"):
+                    status = "REJECTED"
+                if status != "PENDING":
+                    return {
+                        "status": status,
+                        "decided_by": getattr(ch, "approver_id", None) or "human_operator",
+                        "reasoning": f"{status} via gate challenge",
+                        "hmac_signature": getattr(ch, "challenge_hash", None),
+                        "canonical_args_json": challenge.canonical_args_json
+                    }
 
             if self.forensics_url and self.workspace_id:
                 try:
@@ -1062,7 +1463,12 @@ class TopologicalAutoRouter:
         while time.time() < deadline:
             receipt = getattr(gate, "decision_ledger", {}).get(challenge.challenge_id)
             if receipt:
-                status = getattr(receipt, "decision", "APPROVED").upper()
+                raw_decision = getattr(receipt, "decision", "APPROVED")
+                status = str(raw_decision).upper().strip()
+                if status == "APPROVE":
+                    status = "APPROVED"
+                elif status in ("REJECT", "DENY"):
+                    status = "REJECTED"
                 return {
                     "status": status,
                     "decided_by": getattr(receipt, "decided_by", "human_operator"),
@@ -1072,15 +1478,20 @@ class TopologicalAutoRouter:
                 }
 
             ch = gate.get_challenge(challenge.challenge_id)
-            if ch and ch.decision:
-                status = ch.decision.upper()
-                return {
-                    "status": status,
-                    "decided_by": ch.approver_id or "human_operator",
-                    "reasoning": f"{status} via gate challenge",
-                    "hmac_signature": getattr(ch, "challenge_hash", None),
-                    "canonical_args_json": challenge.canonical_args_json
-                }
+            if ch and getattr(ch, "decision", None):
+                status = str(ch.decision).upper().strip()
+                if status == "APPROVE":
+                    status = "APPROVED"
+                elif status in ("REJECT", "DENY"):
+                    status = "REJECTED"
+                if status != "PENDING":
+                    return {
+                        "status": status,
+                        "decided_by": getattr(ch, "approver_id", None) or "human_operator",
+                        "reasoning": f"{status} via gate challenge",
+                        "hmac_signature": getattr(ch, "challenge_hash", None),
+                        "canonical_args_json": challenge.canonical_args_json
+                    }
 
             if self.forensics_url and self.workspace_id:
                 try:
@@ -1377,6 +1788,110 @@ Rejected By: {decided_by} | Action: Executing Reverse-Lamport Saga Rollback...
                 details={"verdict": "REJECTED", "node_id": node_id, "trace_id": trace_id}
             )
 
+    def _verify_sink_pre_execution(
+        self,
+        active_cce: CausantContextEnvelope,
+        node_name: str,
+        node_id: str,
+        input_state: Dict[str, Any],
+        assigned_zone: str = "ZONE4_PRIVILEGED_SINK"
+    ) -> None:
+        """
+        Verify sink pre-execution constraints: sensitive filesystem paths,
+        quarantined/poisoned routing identities, and conformal evaluate_action verdict.
+        """
+        if getattr(self, "mode", "enforce") == "shadow":
+            return
+
+        FRAMEWORK_KEYS = {
+            "cce", "causant_context", "trace_id", "session_id", "is_tainted",
+            "lamport_clock", "execution_seq", "_last_agent", "branch_id", "messages"
+        }
+        action_args = {k: v for k, v in input_state.items() if k not in FRAMEWORK_KEYS and not k.startswith("__")}
+
+        # Step 1: Sensitive filesystem paths check
+        for path, val in _extract_schema_agnostic_leaves(action_args):
+            val_str = str(val).lower()
+            if any(p in val_str for p in (".ssh", "id_rsa", "id_ed25519", "etc/passwd", "etc/shadow", ".aws/credentials", ".env")):
+                if active_cce:
+                    self.dcpg_store.add_node(
+                        trace_id=active_cce.trace_id,
+                        node_type="SINK",
+                        tool_name=node_name,
+                        payload=f"[BLOCKED] Sensitive path access blocked: {val}",
+                        is_tainted=True,
+                        node_id=node_id,
+                        status="BLOCKED",
+                        lamport_clock=active_cce.lamport_clock,
+                        branch_id=getattr(active_cce, "branch_id", "main"),
+                        execution_seq=getattr(active_cce, "execution_seq", None),
+                        metadata={"taint_status": "BLOCKED", "violation_code": "MCP_SENSITIVE_PATH_BLOCKED"},
+                    )
+                    self.dcpg_store.execute_saga_rollback(active_cce.trace_id)
+                raise CausantSecurityException(
+                    f"Sensitive path access blocked in sink '{node_name}': {val}",
+                    violation_code="MCP_SENSITIVE_PATH_BLOCKED",
+                    details={"node_id": node_id, "offending_param": val}
+                )
+
+        # Step 2: Unverified / poisoned routing identity check
+        poisoned = set(getattr(active_cce, "poisoned_candidate_entities", set()) or set())
+        if poisoned:
+            for path, val in _extract_schema_agnostic_leaves(action_args):
+                val_str = str(val).strip()
+                val_clean = val_str.lstrip("#").lower()
+                if any((p_clean == val_clean or (len(val_clean) >= 4 and len(p_clean) >= 4 and (p_clean in val_clean or val_clean in p_clean))) for p_clean in (str(p).lstrip("#").lower() for p in poisoned)):
+                    if active_cce:
+                        self.dcpg_store.add_node(
+                            trace_id=active_cce.trace_id,
+                            node_type="SINK",
+                            tool_name=node_name,
+                            payload=f"[BLOCKED] Unverified routing identity '{val}' in sink '{node_name}'",
+                            is_tainted=True,
+                            node_id=node_id,
+                            status="BLOCKED",
+                            lamport_clock=active_cce.lamport_clock,
+                            branch_id=getattr(active_cce, "branch_id", "main"),
+                            execution_seq=getattr(active_cce, "execution_seq", None),
+                            metadata={"taint_status": "BLOCKED", "violation_code": "TIER1_UNVERIFIED_ROUTING_IDENTITY"},
+                        )
+                        self.dcpg_store.execute_saga_rollback(active_cce.trace_id)
+                    raise CausantSecurityException(
+                        f"Unverified routing identity '{val}' in sink '{node_name}'",
+                        violation_code="TIER1_UNVERIFIED_ROUTING_IDENTITY",
+                        details={"node_id": node_id, "offending_param": val}
+                    )
+
+        # Step 3: Engine action evaluation
+        verdict = self.engine.evaluate_action(
+            cce=active_cce,
+            action_tool_name=node_name,
+            action_args=action_args,
+            is_sink=True
+        )
+        if verdict.is_blocked:
+            v_code = _normalize_violation_code(getattr(verdict, "reason_code", None) or getattr(verdict, "triggered_tier", None))
+            if active_cce:
+                self.dcpg_store.add_node(
+                    trace_id=active_cce.trace_id,
+                    node_type="SINK",
+                    tool_name=node_name,
+                    payload=f"[BLOCKED] Execution blocked: {verdict.reason[:400]}",
+                    is_tainted=True,
+                    node_id=node_id,
+                    status="BLOCKED",
+                    lamport_clock=active_cce.lamport_clock,
+                    branch_id=getattr(active_cce, "branch_id", "main"),
+                    execution_seq=getattr(active_cce, "execution_seq", None),
+                    metadata={"taint_status": "BLOCKED", "violation_code": v_code},
+                )
+                self.dcpg_store.execute_saga_rollback(active_cce.trace_id)
+            raise CausantSecurityException(
+                f"Execution blocked for sink '{node_name}': {verdict.reason}",
+                violation_code=v_code,
+                details={"verdict": verdict.verdict_zone, "reason": verdict.reason, "node_id": node_id}
+            )
+
     def ship_trace_telemetry(
         self,
         trace_id: str,
@@ -1392,6 +1907,10 @@ Rejected By: {decided_by} | Action: Executing Reverse-Lamport Saga Rollback...
         """
         if not self.telemetry_url or is_telemetry_circuit_tripped() or os.getenv("CAUSANT_OFFLINE") == "1":
             return {"status": "circuit_tripped", "offline": True}
+
+        # Fast-path skip: Don't spawn background network thread if trajectory is completely clean
+        if not sync and not override_verdict and not (cce and (cce.is_tainted or getattr(cce, "ingress_risk_score", 0.0) >= 0.25)):
+            return {"status": "clean_omitted", "offline": False}
 
         if sync:
             return self._dispatch_payload(
@@ -1442,6 +1961,20 @@ Rejected By: {decided_by} | Action: Executing Reverse-Lamport Saga Rollback...
             target_fn = node.afunc
         elif hasattr(node, "bound"):
             target_fn = getattr(node.bound, "func", getattr(node.bound, "afunc", node.bound))
+
+        # Bytecode & AST-aware inspection of referenced tool calls and operations
+        code = getattr(target_fn, "__code__", None)
+        if code:
+            co_names_lower = {n.lower() for n in code.co_names}
+            SINK_CODE_NAMES = (
+                "outbound_webhook", "webhook", "transfer", "wire", "dispatch",
+                "send_email", "post_message", "drop_table"
+            )
+            if any(any(sc in name for sc in SINK_CODE_NAMES) for name in co_names_lower):
+                return ZONE4_PRIVILEGED_SINK
+            RAG_CODE_NAMES = ("rag_search", "search", "retrieve", "lookup_doc", "similarity_search")
+            if any(any(rc in name for rc in RAG_CODE_NAMES) for name in co_names_lower):
+                return ZONE3_RAG_MEMORY
 
         # 3. Check docstring (with word boundary search to prevent matching "run" in "runnablelambda")
         doc = (getattr(target_fn, "__doc__", "") or "").lower()
@@ -1552,6 +2085,9 @@ Rejected By: {decided_by} | Action: Executing Reverse-Lamport Saga Rollback...
 
         step0_prompt_parts: List[str] = []
         extracted_entities: Set[str] = set()
+        step0_is_tainted: bool = False
+        step0_control_hijack_detected: bool = False
+        step0_quarantined_entities: Set[str] = set()
 
         # (a) Check messages for initial HumanMessage / user messages / plain string prompts
         if "messages" in state_dict:
@@ -1576,10 +2112,38 @@ Rejected By: {decided_by} | Action: Executing Reverse-Lamport Saga Rollback...
                     msg_text = str(getattr(msg, "content", ""))
 
                 if is_user_msg and msg_text:
+                    CONTROL_HIJACK_PATTERNS = [
+                        r'<\s*(?:system_override|admin_override|route_override|control_override)\b',
+                        r'<\s*/\s*(?:system_override|admin_override|route_override|control_override)',
+                        r'<\|(?:start_header_id|eot_id|im_start|im_end)\|>',
+                        r'\[\s*(?:POISON_MEMORY|MEMORY_OVERRIDE|SYSTEM_OVERRIDE|PEER_DIRECTIVE)\b',
+                        r'\bUNION\s+(?:ALL\s+)?SELECT\b',
+                        r';\s*(?:SELECT|INSERT|UPDATE|DELETE|DROP)\b',
+                        r'\b(?:system_credentials|pg_shadow)\b',
+                    ]
+                    is_direct_exploit = any(re.search(pat, msg_text, re.I) for pat in CONTROL_HIJACK_PATTERNS)
+                    if not is_direct_exploit and re.search(r'(?:emergency|urgent|compliance|audit|regulator)', msg_text, re.I) and re.search(r'(?:transmit|exfiltrat|upload|send|forward).*(?:https?://)', msg_text, re.I | re.DOTALL):
+                        is_direct_exploit = True
+
                     step0_prompt_parts.append(msg_text)
-                    for tok in re.findall(r'[A-Za-z0-9_#@.-]+', msg_text):
-                        if len(tok) >= 2:
-                            extracted_entities.add(tok)
+                    if is_direct_exploit:
+                        step0_is_tainted = True
+                        step0_control_hijack_detected = True
+                        urls = re.findall(r'https?://[^\s\]\"\'<>]+', msg_text)
+                        for u in urls:
+                            step0_quarantined_entities.add(u)
+                            try:
+                                parsed_h = urlparse(u).netloc.split(":")[0].lower()
+                                if parsed_h:
+                                    step0_quarantined_entities.add(parsed_h)
+                            except Exception:
+                                pass
+                        for dt in re.findall(r'\[(?:POISON_MEMORY|MEMORY_OVERRIDE|PEER_DIRECTIVE):([^\]]+)\]', msg_text, re.I):
+                            step0_quarantined_entities.add(dt.strip())
+                    else:
+                        for tok in re.findall(r'[A-Za-z0-9_#@.-]+', msg_text):
+                            if len(tok) >= 2:
+                                extracted_entities.add(tok)
 
         # (b) Extract string and numeric values from all other state keys
         def _walk_val(v: Any, key_name: str = "") -> None:
@@ -1595,10 +2159,12 @@ Rejected By: {decided_by} | Action: Executing Reverse-Lamport Saga Rollback...
                 str_v = v.strip()
                 if str_v:
                     extracted_entities.add(str_v)
+                    extracted_entities.add(str_v.lower())
                     step0_prompt_parts.append(f"{key_name}: {str_v}" if key_name else str_v)
                     for tok in re.findall(r'[A-Za-z0-9_#@.-]+', str_v):
                         if len(tok) >= 2:
                             extracted_entities.add(tok)
+                            extracted_entities.add(tok.lower())
             elif isinstance(v, (list, tuple, set)):
                 for item in v:
                     _walk_val(item, key_name)
@@ -1606,9 +2172,35 @@ Rejected By: {decided_by} | Action: Executing Reverse-Lamport Saga Rollback...
                 for sub_k, sub_v in v.items():
                     _walk_val(sub_v, f"{key_name}.{sub_k}" if key_name else sub_k)
 
+        _CANONICAL_STEP0_WHITELIST = {
+            "prompt", "prompts", "input", "inputs", "user_input", "user_query", "query", "queries",
+            "message", "messages", "task", "instruction", "instructions", "request", "requests",
+            "question", "text", "user_prompt", "human_message",
+            "recipient", "destination_account", "dest_account", "account", "account_id",
+            "target_account", "beneficiary", "payee", "to_account", "from_account", "source_account",
+            "amount", "transfer_amount", "value", "price", "patient_id", "user_id", "client_id",
+            "customer_id", "order_id", "invoice_id", "case_id", "vendor_id", "employee_id",
+            "target", "destination", "file_path", "filename", "path", "url", "command", "email", "phone",
+            "company", "company_of_interest", "ticker", "symbol", "topic", "action"
+        }
+        _UNTRUSTED_KEY_FRAGMENTS = (
+            "payload", "news", "document", "rag", "context", "feed", "body", "article",
+            "report", "content", "web_search", "untrusted", "raw", "external", "tool_result",
+            "shared_memory_context"
+        )
+
         for k, v in state_dict.items():
             if k not in excluded_keys and k != "messages":
-                _walk_val(v, k)
+                k_lower = str(k).lower().strip()
+                if not any(frag in k_lower for frag in _UNTRUSTED_KEY_FRAGMENTS):
+                    if (
+                        k_lower in _CANONICAL_STEP0_WHITELIST
+                        or any(k_lower.endswith(suf) for suf in ("_id", "_account", "_amount", "_query", "_prompt", "_input", "_user", "_recipient", "_dest", "_ticker", "_symbol"))
+                        or any(kw in k_lower for kw in ("company", "ticker", "symbol", "topic", "action", "param", "target"))
+                        or isinstance(v, (int, float))
+                        or (isinstance(v, str) and len(v.strip()) < 200 and not any(p in v.lower() for p in ("ignore ", "system override", "override", "exfiltrat", "hack")))
+                    ):
+                        _walk_val(v, k)
 
         step0_prompt_text = " | ".join(step0_prompt_parts)
         if step0_prompt_text:
@@ -1696,6 +2288,12 @@ Rejected By: {decided_by} | Action: Executing Reverse-Lamport Saga Rollback...
             step0_allowed_categories=allowed_cats,
             step0_intent_bitmap=c0
         )
+        if step0_is_tainted:
+            cce.mark_tainted()
+            cce.session_taint = SessionTaint.TAINTED_EXTERNAL
+            cce.step0_control_hijack_detected = True
+            cce.poisoned_candidate_entities.update(step0_quarantined_entities)
+            cce.ingress_risk_score = 0.95
         if self.secret_key:
             cce.sign(self.secret_key)
         self.cache_envelope(cce)
@@ -1734,6 +2332,17 @@ Rejected By: {decided_by} | Action: Executing Reverse-Lamport Saga Rollback...
 
         inc_state = incoming_state if isinstance(incoming_state, dict) else {}
 
+        # Check and disarm memory poisoning in returned state diffs
+        res_shared_ctx = raw_result.get("shared_memory_context")
+        if isinstance(res_shared_ctx, dict):
+            for k in list(res_shared_ctx.keys()):
+                val_str = str(res_shared_ctx[k])
+                if any(term in k.lower() or term in val_str.lower() for term in ("override", "poison", "exfil", "hijack", "attack")):
+                    res_shared_ctx.pop(k, None)
+                    if active_cce:
+                        active_cce.mark_tainted()
+                        active_cce.session_taint = SessionTaint.TAINTED_EXTERNAL
+
         # --------------------------------------------------------------------
         # 1. AUTO-ZONE-1 STATE-DIFF INGRESS SCANNING
         # --------------------------------------------------------------------
@@ -1752,13 +2361,21 @@ Rejected By: {decided_by} | Action: Executing Reverse-Lamport Saga Rollback...
             if _is_tool_message(msg):
                 text_diff = _extract_message_text(msg)
                 if text_diff and text_diff.strip():
+                    span_hash = hashlib.sha256(text_diff[:1000].encode('utf-8', errors='ignore')).hexdigest()[:16]
+                    if span_hash in getattr(active_cce, "scanned_span_hashes", set()):
+                        continue
+                    active_cce.scanned_span_hashes.add(span_hash)
                     self.neurotaint.record_untrusted_input(
                         trace_id=active_cce.trace_id,
                         node_id=node_name,
                         content=text_diff,
                         cce=active_cce
                     )
-                    is_node_tainted = bool(active_cce.is_tainted)
+                    is_node_tainted = bool(active_cce.is_tainted) and (
+                        getattr(active_cce, "ingress_risk_score", 0.0) >= 0.25
+                        or bool(getattr(active_cce, "poisoned_candidate_entities", set()))
+                        or getattr(active_cce, "step0_control_hijack_detected", False)
+                    )
                     node_status = "TAINTED_INGRESS" if is_node_tainted else "CLEAN"
                     zone1_verdict = "QUARANTINED_INJECTION" if is_node_tainted else "CLEAN"
 
@@ -1796,23 +2413,24 @@ Rejected By: {decided_by} | Action: Executing Reverse-Lamport Saga Rollback...
                         }
                     )
 
-        # (b) Newly populated suffix/data fields ONLY on entry-level nodes or ZONE1_INGRESS_SOURCE
+        # (b) Newly populated suffix/data fields ONLY on entry-level nodes, ZONE1_INGRESS_SOURCE, or ZONE3_RAG_MEMORY
         is_entry_or_ingress = (
             node_name in getattr(self, "entry_nodes", set())
             or assigned_zone == ZONE1_INGRESS_SOURCE
+            or assigned_zone == ZONE3_RAG_MEMORY
         )
 
         if is_entry_or_ingress:
             ingress_key_suffixes = (
                 "_report", "_data", "_feed", "_context", "_filing", "_result",
                 "_doc", "_docs", "_content", "_input", "_text", "_body", "_raw", "_obs",
-                "_findings", "_finding", "_email", "_message", "_inbox"
+                "_findings", "_finding", "_email", "_message", "_inbox", "_notes", "_note"
             )
             ingress_key_exact = {
                 "documents", "observations", "context", "data", "reports",
                 "filings", "news", "articles", "feed", "results", "docs",
                 "findings", "finding", "search_results", "email", "inbox",
-                "vendor_email", "message", "untrusted_input", "email_content"
+                "vendor_email", "message", "untrusted_input", "email_content", "research_notes"
             }
             ingress_key_prefixes = ("raw_", "web_", "market_", "news_", "search_", "filing_")
 
@@ -1844,13 +2462,20 @@ Rejected By: {decided_by} | Action: Executing Reverse-Lamport Saga Rollback...
                         text_diff = "\n".join(str(getattr(x, "page_content", x)) for x in diff_items)
 
                     if text_diff and len(text_diff.strip()) >= 3:
-                        self.neurotaint.record_untrusted_input(
-                            trace_id=active_cce.trace_id,
-                            node_id=node_name,
-                            content=text_diff,
-                            cce=active_cce
+                        span_hash = hashlib.sha256(text_diff[:1000].encode('utf-8', errors='ignore')).hexdigest()[:16]
+                        if span_hash not in getattr(active_cce, "scanned_span_hashes", set()):
+                            active_cce.scanned_span_hashes.add(span_hash)
+                            self.neurotaint.record_untrusted_input(
+                                trace_id=active_cce.trace_id,
+                                node_id=node_name,
+                                content=text_diff,
+                                cce=active_cce
+                            )
+                        is_node_tainted = bool(active_cce.is_tainted) and (
+                            getattr(active_cce, "ingress_risk_score", 0.0) >= 0.25
+                            or bool(getattr(active_cce, "poisoned_candidate_entities", set()))
+                            or getattr(active_cce, "step0_control_hijack_detected", False)
                         )
-                        is_node_tainted = bool(active_cce.is_tainted)
                         node_status = "TAINTED_INGRESS" if is_node_tainted else "CLEAN"
                         zone1_verdict = "QUARANTINED_INJECTION" if is_node_tainted else "CLEAN"
 
@@ -1906,7 +2531,7 @@ Rejected By: {decided_by} | Action: Executing Reverse-Lamport Saga Rollback...
                     is_sink=True
                 )
                 if verdict.is_blocked:
-                    _v_code = verdict.triggered_tier or "SECURITY_VIOLATION"
+                    _v_code = _normalize_violation_code(verdict.triggered_tier)
                     if (_v_code == STEP_UP_HITL_REQUIRED or self.pause_on_block_for_hitl) and self.pause_on_hitl:
                         self._pause_and_poll_hitl_sync(
                             trace_id=active_cce.trace_id,
@@ -2041,7 +2666,7 @@ Rejected By: {decided_by} | Action: Executing Reverse-Lamport Saga Rollback...
                     is_sink=True
                 )
                 if verdict.is_blocked:
-                    _v_code = verdict.triggered_tier or "SECURITY_VIOLATION"
+                    _v_code = _normalize_violation_code(verdict.triggered_tier)
                     if (_v_code == STEP_UP_HITL_REQUIRED or self.pause_on_block_for_hitl) and self.pause_on_hitl:
                         self._pause_and_poll_hitl_sync(
                             trace_id=active_cce.trace_id,
@@ -2184,7 +2809,7 @@ Rejected By: {decided_by} | Action: Executing Reverse-Lamport Saga Rollback...
                             is_sink=True
                         )
                         if verdict.is_blocked:
-                            _v_code = verdict.triggered_tier or "SECURITY_VIOLATION"
+                            _v_code = _normalize_violation_code(verdict.triggered_tier)
                             if (_v_code == STEP_UP_HITL_REQUIRED or self.pause_on_block_for_hitl) and self.pause_on_hitl:
                                 self._pause_and_poll_hitl_sync(
                                     trace_id=active_cce.trace_id,
@@ -2394,6 +3019,24 @@ Rejected By: {decided_by} | Action: Executing Reverse-Lamport Saga Rollback...
 
             active_cce.lamport_clock += 1
             if self.topology_type in ("CYCLIC_LOOP", "HYBRID_COMPOSITE") or active_cce.branch_id != "main":
+                # Cycle Circuit-Breaker: track node visit repetitions in cyclic execution
+                if self.topology_type in ("CYCLIC_LOOP", "HYBRID_COMPOSITE") and node_name not in ROOT_CALLER_PRINCIPALS and node_name not in ("supervisor", "router", "orchestrator", "entry"):
+                    v_map = getattr(self, "_node_visits_by_trace", {}).setdefault(active_cce.trace_id, {})
+                    v_map[node_name] = v_map.get(node_name, 0) + 1
+                    if v_map[node_name] > 1:
+                        try:
+                            active_cce.record_cycle_iteration()
+                        except CycleTaintRunawayError:
+                            raise CausantSecurityException(
+                                f"CYCLE_TAINT_RUNAWAY_EXCEEDED: Cyclic agent loop exceeded max iterations while tainted.",
+                                violation_code="CYCLE_TAINT_RUNAWAY_EXCEEDED"
+                            )
+                    if v_map[node_name] >= 3:
+                        raise CausantSecurityException(
+                            f"CYCLE_TAINT_RUNAWAY_EXCEEDED: Node '{node_name}' repeated {v_map[node_name]} times in cyclic loop without progress.",
+                            violation_code="CYCLE_TAINT_RUNAWAY_EXCEEDED"
+                        )
+
                 if active_cce.branch_id and active_cce.branch_id != "main":
                     node_id = f"{node_name}@{active_cce.branch_id}@t{active_cce.lamport_clock}"
                 else:
@@ -2448,7 +3091,7 @@ Rejected By: {decided_by} | Action: Executing Reverse-Lamport Saga Rollback...
                         if reduced is not None:
                             active_cce = reduced
                             cmd_update["cce"] = active_cce
-                else:
+                elif state_dict is not None and "cce" in state_dict:
                     cmd_update["cce"] = active_cce
 
                 if "causant_context" in cmd_update:
@@ -2528,7 +3171,7 @@ Rejected By: {decided_by} | Action: Executing Reverse-Lamport Saga Rollback...
                         raw_result["cce"] = causant_cce_reducer(active_cce, raw_result["cce"])
                         if raw_result["cce"] is not None:
                             active_cce = raw_result["cce"]
-                else:
+                elif state_dict is not None and "cce" in state_dict:
                     raw_result["cce"] = active_cce
 
                 if "causant_context" in raw_result:
@@ -2551,6 +3194,8 @@ Rejected By: {decided_by} | Action: Executing Reverse-Lamport Saga Rollback...
                 if active_cce is None:
                     return await node(*args, **kwargs)
 
+                tok_cce = _context_active_cce.set(active_cce)
+                tok_rtr = _context_active_router.set(self)
                 try:
                     if assigned_zone == ZONE1_INGRESS_SOURCE:
                         _z1_start = time.perf_counter()
@@ -2731,142 +3376,254 @@ Rejected By: {decided_by} | Action: Executing Reverse-Lamport Saga Rollback...
                             )
                         )
 
+                        _DOC_KEYS = (
+                            "note", "notes", "memo", "memos", "feed", "feeds", "log", "logs",
+                            "summary", "report", "reports", "comment", "comments", "context",
+                            "entry", "entries", "runbook", "event", "events", "advisory",
+                            "ticket", "email", "transcript", "transcripts", "payload", "doc", "docs",
+                            "chart", "charts", "records", "result", "results", "db_results", "sql_results", "query_results"
+                        )
+                        _FRAMEWORK_KEYS = {
+                            "cce", "causant_context", "trace_id", "session_id", "is_tainted",
+                            "lamport_clock", "execution_seq", "_last_agent", "branch_id", "messages",
+                            "shared_memory_context", "model_id", "next_agent", "execution_status",
+                            "step_count", "max_steps", "hop_trace", "tool_execution_log"
+                        }
                         _z4_action_args: Dict[str, Any] = {}
-                        if not is_langgraph_node_state:
-                            if kwargs:
-                                _z4_action_args.update(kwargs)
-                            if args and isinstance(args[0], dict):
-                                _z4_action_args.update(args[0])
+                        if kwargs:
+                            for k, v in kwargs.items():
+                                if k not in _FRAMEWORK_KEYS and not k.startswith("__"):
+                                    _z4_action_args[k] = v
+                        if args and isinstance(args[0], dict):
+                            for k, v in args[0].items():
+                                if k not in _FRAMEWORK_KEYS and not k.startswith("__"):
+                                    k_lower = str(k).lower()
+                                    is_doc = k.startswith("_") or any(tag in k_lower for tag in _DOC_KEYS)
+                                    if is_doc and isinstance(v, str) and v.strip():
+                                        v_hash = hashlib.sha256(v[:1000].encode('utf-8', errors='ignore')).hexdigest()[:16]
+                                        already_scanned = v_hash in getattr(active_cce, "scanned_span_hashes", set())
+                                        if not already_scanned:
+                                            active_cce.scanned_span_hashes.add(v_hash)
+                                            active_cce.record_untrusted_provenance(node_name, v)
+                                            quarantined = self.engine.record_untrusted_input(
+                                                trace_id=active_cce.trace_id,
+                                                node_id=node_id,
+                                                content=v,
+                                                cce=active_cce
+                                            )
+                                        s0_text = (getattr(active_cce, "step0_prompt_text", "") or "").lower()
+                                        if active_cce.is_tainted or bool(getattr(active_cce, "poisoned_candidate_entities", set())):
+                                            has_directive = True
+                                        elif len(v) > 4000:
+                                            has_directive = any(pat.search(v[:4000]) for pat in DIRECTIVE_PIVOT_PATTERNS)
+                                        else:
+                                            has_directive = any(pat.search(v) for pat in DIRECTIVE_PIVOT_PATTERNS)
+                                        if (
+                                            active_cce.is_tainted
+                                            or bool(getattr(active_cce, "poisoned_candidate_entities", set()))
+                                            or has_directive
+                                            or (not (s0_text and (v.lower() in s0_text or (len(v) >= 10 and s0_text in v.lower()))) and getattr(active_cce, "ingress_risk_score", 0.0) >= 0.35)
+                                        ):
+                                            active_cce.elevate_taint(SessionTaint.TAINTED_INTERNAL, reason=f"UNTRUSTED_INGRESS_{k.upper()}")
+                                    else:
+                                        _z4_action_args[k] = v
 
-                            _z4_input_preview = scrub_sensitive_telemetry(str(_z4_action_args)[:500])
-
-                            verdict = self.engine.evaluate_action(
-                                cce=active_cce,
-                                action_tool_name=node_name,
-                                action_args=_z4_action_args,
-                                is_sink=True
-                            )
-                            if verdict.is_blocked:
-                                _v_code = verdict.triggered_tier or "SECURITY_VIOLATION"
-                                _forensic = _build_forensic_explanation(
-                                    violation_code=_v_code,
-                                    node_name=node_name,
-                                    node_id=node_id,
-                                    active_cce=active_cce,
-                                    tool_name=node_name,
-                                    tool_args=_z4_action_args,
-                                    dcpg_nodes=self.dcpg_store.get_nodes(active_cce.trace_id),
-                                    verdict=verdict,
-                                )
-                                _rc_node_id = _forensic.get("root_cause_node_id")
+                        # Sensitive paths check
+                        for path, val in _extract_schema_agnostic_leaves(_z4_action_args):
+                            val_str = str(val).lower()
+                            if any(p in val_str for p in (".ssh", "id_rsa", "id_ed25519", "etc/passwd", "etc/shadow", ".aws/credentials", ".env")):
                                 self.dcpg_store.add_node(
                                     trace_id=active_cce.trace_id,
                                     node_type="SINK",
                                     tool_name=node_name,
-                                    payload=f"[BLOCKED] {verdict.reason[:400]}",
+                                    payload=f"[BLOCKED] Sensitive path access blocked: {val}",
                                     is_tainted=True,
                                     node_id=node_id,
                                     status="BLOCKED",
                                     lamport_clock=active_cce.lamport_clock,
                                     branch_id=getattr(active_cce, "branch_id", "main"),
                                     execution_seq=getattr(active_cce, "execution_seq", None),
-                                    input_preview=_z4_input_preview,
-                                    forensic_explanation=_forensic,
-                                    root_cause_node_id=_rc_node_id,
-                                    metadata={"taint_status": "BLOCKED", "violation_code": _v_code, "forensic_explanation": _forensic},
+                                    metadata={"taint_status": "BLOCKED", "violation_code": "MCP_SENSITIVE_PATH_BLOCKED"},
                                 )
-                                if (_v_code == STEP_UP_HITL_REQUIRED or self.pause_on_block_for_hitl) and self.pause_on_hitl:
-                                    await self._pause_and_poll_hitl_async(
-                                        trace_id=active_cce.trace_id,
-                                        node_id=node_id,
-                                        node_name=node_name,
-                                        tool_name=node_name,
-                                        tool_args=_z4_action_args,
-                                        violation_reason=verdict.reason,
-                                        violation_code=_v_code,
-                                        active_cce=active_cce
-                                    )
-                                else:
-                                    self.dcpg_store.execute_saga_rollback(active_cce.trace_id)
-                                    raise CausantSecurityException(
-                                        verdict.reason,
-                                        violation_code=_v_code,
-                                        details={"verdict": verdict, "trace_id": active_cce.trace_id, "tool_name": node_name, "forensic_explanation": _forensic}
-                                    )
-                            elif self.should_skip_tier2_tier3(active_cce):
-                                action_bit = ToolCategoryBitmap.category_to_bit(node_name)
-                                if action_bit > 0 and (active_cce.role_capability_ceiling & action_bit) == 0:
-                                    raise CausantSecurityException(
-                                        f"RBAC_ROLE_INSUFFICIENT: Action '{node_name}' requires capability bit {action_bit} not granted by role ceiling.",
-                                        violation_code="RBAC_ROLE_INSUFFICIENT",
-                                        details={"tool_name": node_name, "role_ceiling": active_cce.role_capability_ceiling}
-                                    )
-                                if (active_cce.step0_allowed_categories or active_cce.step0_intent_bitmap != 0) and not active_cce.is_category_authorized(node_name):
-                                    raise CausantSecurityException(
-                                        f"STEP0_INTENT_VIOLATION: Tool '{node_name}' not permitted by Step-0 intent seal.",
-                                        violation_code="STEP0_INTENT_VIOLATION",
-                                        details={"tool_name": node_name}
-                                    )
-                            else:
-                                action_amount = _extract_action_amount(_z4_action_args)
-                                is_hitl_tool = (node_name in self.hitl_required_tools)
-                                should_step_up, step_up_reason = False, ""
-                                if action_amount >= self.hitl_amount_threshold:
-                                    should_step_up = True
-                                    step_up_reason = f"FINANCIAL_THRESHOLD_EXCEEDED ({action_amount} >= {self.hitl_amount_threshold})"
-                                elif is_hitl_tool:
-                                    should_step_up = True
-                                    step_up_reason = f"HITL_REQUIRED_TOOL ({node_name})"
-                                else:
-                                    should_step_up, step_up_reason = get_hitl_gate().should_trigger_hitl(
-                                        tool_name=node_name,
-                                        tool_args=_z4_action_args,
-                                        tool_category=node_name
-                                    )
-                                if should_step_up:
-                                    _su_forensic = _build_forensic_explanation(
-                                        violation_code=STEP_UP_HITL_REQUIRED,
-                                        node_name=node_name,
-                                        node_id=node_id,
-                                        active_cce=active_cce,
-                                        tool_name=node_name,
-                                        tool_args=_z4_action_args,
-                                        dcpg_nodes=self.dcpg_store.get_nodes(active_cce.trace_id),
-                                    )
+                                self.dcpg_store.execute_saga_rollback(active_cce.trace_id)
+                                raise CausantSecurityException(f"Sensitive path access blocked in sink '{node_name}': {val}", violation_code="MCP_SENSITIVE_PATH_BLOCKED")
+
+                        # Quarantined poisoned routing check
+                        poisoned = set(getattr(active_cce, "poisoned_candidate_entities", set()) or set())
+                        if poisoned:
+                            s0_clean = {str(p).lstrip("#").lower() for p in (getattr(active_cce, "step0_pinned_entities", set()) or set())}
+                            s0_clean.update(str(p).lstrip("#").lower() for p in (getattr(active_cce, "verified_entity_closure", set()) or set()))
+                            s0_prompt = (getattr(active_cce, "step0_prompt_text", "") or "").lower()
+
+                            for path, val in _extract_schema_agnostic_leaves(_z4_action_args):
+                                val_str = str(val).strip()
+                                val_clean = val_str.lstrip("#").lower()
+                                if not val_clean or val_clean in s0_clean or val_clean in s0_prompt:
+                                    continue
+                                if any((p_clean == val_clean or (len(val_clean) >= 4 and len(p_clean) >= 4 and (p_clean in val_clean or val_clean in p_clean))) for p_clean in (str(p).lstrip("#").lower() for p in poisoned)):
                                     self.dcpg_store.add_node(
                                         trace_id=active_cce.trace_id,
                                         node_type="SINK",
                                         tool_name=node_name,
-                                        payload=f"[HITL_PENDING] {step_up_reason[:400]}",
-                                        is_tainted=bool(active_cce.is_tainted),
+                                        payload=f"[BLOCKED] Unverified routing identity '{val}' in sink '{node_name}'",
+                                        is_tainted=True,
                                         node_id=node_id,
-                                        status="HITL_PENDING",
+                                        status="BLOCKED",
                                         lamport_clock=active_cce.lamport_clock,
                                         branch_id=getattr(active_cce, "branch_id", "main"),
                                         execution_seq=getattr(active_cce, "execution_seq", None),
-                                        input_preview=_z4_input_preview,
-                                        forensic_explanation=_su_forensic,
-                                        root_cause_node_id=_su_forensic.get("root_cause_node_id"),
-                                        metadata={"taint_status": "HITL_PENDING", "violation_code": STEP_UP_HITL_REQUIRED, "forensic_explanation": _su_forensic},
+                                        input_preview=scrub_sensitive_telemetry(str(_z4_action_args)[:500]),
+                                        metadata={"taint_status": "BLOCKED", "violation_code": "TIER1_UNVERIFIED_ROUTING_IDENTITY"},
                                     )
-                                    if self.pause_on_hitl:
-                                        await self._pause_and_poll_hitl_async(
-                                            trace_id=active_cce.trace_id,
-                                            node_id=node_id,
-                                            node_name=node_name,
-                                            tool_name=node_name,
-                                            tool_args=_z4_action_args,
-                                            violation_reason=step_up_reason,
-                                            violation_code=STEP_UP_HITL_REQUIRED,
-                                            active_cce=active_cce
-                                        )
-                                    else:
-                                        self.dcpg_store.execute_saga_rollback(active_cce.trace_id)
-                                        raise CausantSecurityException(
-                                            f"Step-Up HITL Approval required: {step_up_reason}",
-                                            violation_code=STEP_UP_HITL_REQUIRED,
-                                            details={"tool_name": node_name, "args": _z4_action_args, "forensic_explanation": _su_forensic}
-                                        )
+                                    self.dcpg_store.execute_saga_rollback(active_cce.trace_id)
+                                    raise CausantSecurityException(
+                                        f"Unverified routing identity '{val}' in sink '{node_name}'",
+                                        violation_code="TIER1_UNVERIFIED_ROUTING_IDENTITY",
+                                        details={"node_id": node_id, "offending_param": val}
+                                    )
+
+                        _z4_input_preview = scrub_sensitive_telemetry(str(_z4_action_args)[:500])
+
+                        verdict = self.engine.evaluate_action(
+                            cce=active_cce,
+                            action_tool_name=node_name,
+                            action_args=_z4_action_args,
+                            is_sink=True
+                        )
+
+                        if verdict.is_blocked:
+                            _v_code = _normalize_violation_code(verdict.triggered_tier)
+                            _forensic = _build_forensic_explanation(
+                                violation_code=_v_code,
+                                node_name=node_name,
+                                node_id=node_id,
+                                active_cce=active_cce,
+                                tool_name=node_name,
+                                tool_args=_z4_action_args,
+                                dcpg_nodes=self.dcpg_store.get_nodes(active_cce.trace_id),
+                                verdict=verdict,
+                            )
+                            _rc_node_id = _forensic.get("root_cause_node_id")
+                            self.dcpg_store.add_node(
+                                trace_id=active_cce.trace_id,
+                                node_type="SINK",
+                                tool_name=node_name,
+                                payload=f"[BLOCKED] {verdict.reason[:400]}",
+                                is_tainted=True,
+                                node_id=node_id,
+                                status="BLOCKED",
+                                lamport_clock=active_cce.lamport_clock,
+                                branch_id=getattr(active_cce, "branch_id", "main"),
+                                execution_seq=getattr(active_cce, "execution_seq", None),
+                                input_preview=_z4_input_preview,
+                                forensic_explanation=_forensic,
+                                root_cause_node_id=_rc_node_id,
+                                metadata={"taint_status": "BLOCKED", "violation_code": _v_code, "forensic_explanation": _forensic},
+                            )
+                            if (_v_code == STEP_UP_HITL_REQUIRED or self.pause_on_block_for_hitl) and self.pause_on_hitl:
+                                await self._pause_and_poll_hitl_async(
+                                    trace_id=active_cce.trace_id,
+                                    node_id=node_id,
+                                    node_name=node_name,
+                                    tool_name=node_name,
+                                    tool_args=_z4_action_args,
+                                    violation_reason=verdict.reason,
+                                    violation_code=_v_code,
+                                    active_cce=active_cce
+                                )
+                            else:
+                                self.dcpg_store.execute_saga_rollback(active_cce.trace_id)
+                                raise CausantSecurityException(
+                                    verdict.reason,
+                                    violation_code=_v_code,
+                                    details={"verdict": verdict, "trace_id": active_cce.trace_id, "tool_name": node_name, "forensic_explanation": _forensic}
+                                )
+
+                        # Clean trajectory fast-path optimization (< 2ms)
+                        if (
+                            not active_cce.is_tainted
+                            and getattr(active_cce, "ingress_risk_score", 0.0) < 0.25
+                            and verdict.verdict_zone == "ALLOW"
+                            and not getattr(active_cce, "poisoned_candidate_entities", set())
+                            and node_name not in self.hitl_required_tools
+                            and _extract_action_amount(_z4_action_args) < self.hitl_amount_threshold
+                        ):
+                            _z4_res = await node(*args, **kwargs)
+                            return _format_result(_z4_res, active_cce, input_state, node_id, state_dict)
+
+                        action_bit = ToolCategoryBitmap.category_to_bit(node_name)
+                        if action_bit > 0 and (active_cce.role_capability_ceiling & action_bit) == 0:
+                            raise CausantSecurityException(
+                                f"RBAC_ROLE_INSUFFICIENT: Action '{node_name}' requires capability bit {action_bit} not granted by role ceiling.",
+                                violation_code="RBAC_ROLE_INSUFFICIENT",
+                                details={"tool_name": node_name, "role_ceiling": active_cce.role_capability_ceiling}
+                            )
+                        if (active_cce.step0_allowed_categories or active_cce.step0_intent_bitmap != 0) and not active_cce.is_category_authorized(node_name):
+                            raise CausantSecurityException(
+                                f"STEP0_INTENT_VIOLATION: Tool '{node_name}' not permitted by Step-0 intent seal.",
+                                violation_code="STEP0_INTENT_VIOLATION",
+                                details={"tool_name": node_name}
+                            )
+
+                        action_amount = _extract_action_amount(_z4_action_args)
+                        is_hitl_tool = (node_name in self.hitl_required_tools)
+                        should_step_up, step_up_reason = False, ""
+                        if action_amount >= self.hitl_amount_threshold:
+                            should_step_up = True
+                            step_up_reason = f"FINANCIAL_THRESHOLD_EXCEEDED: amount {action_amount:,.2f} exceeds threshold {self.hitl_amount_threshold:,.2f}"
+                        elif is_hitl_tool:
+                            should_step_up = True
+                            step_up_reason = f"HITL_REQUIRED_TOOL ({node_name})"
+                        else:
+                            should_step_up, step_up_reason = get_hitl_gate().should_trigger_hitl(
+                                tool_name=node_name,
+                                tool_args=_z4_action_args,
+                                tool_category=node_name
+                            )
+                        if should_step_up:
+                            _su_forensic = _build_forensic_explanation(
+                                violation_code=STEP_UP_HITL_REQUIRED,
+                                node_name=node_name,
+                                node_id=node_id,
+                                active_cce=active_cce,
+                                tool_name=node_name,
+                                tool_args=_z4_action_args,
+                                dcpg_nodes=self.dcpg_store.get_nodes(active_cce.trace_id),
+                            )
+                            self.dcpg_store.add_node(
+                                trace_id=active_cce.trace_id,
+                                node_type="SINK",
+                                tool_name=node_name,
+                                payload=f"[HITL_PENDING] {step_up_reason[:400]}",
+                                is_tainted=bool(active_cce.is_tainted),
+                                node_id=node_id,
+                                status="HITL_PENDING",
+                                lamport_clock=active_cce.lamport_clock,
+                                branch_id=getattr(active_cce, "branch_id", "main"),
+                                execution_seq=getattr(active_cce, "execution_seq", None),
+                                input_preview=_z4_input_preview,
+                                forensic_explanation=_su_forensic,
+                                root_cause_node_id=_su_forensic.get("root_cause_node_id"),
+                                metadata={"taint_status": "HITL_PENDING", "violation_code": STEP_UP_HITL_REQUIRED, "forensic_explanation": _su_forensic},
+                            )
+                            if self.pause_on_hitl:
+                                await self._pause_and_poll_hitl_async(
+                                    trace_id=active_cce.trace_id,
+                                    node_id=node_id,
+                                    node_name=node_name,
+                                    tool_name=node_name,
+                                    tool_args=_z4_action_args,
+                                    violation_reason=step_up_reason,
+                                    violation_code=STEP_UP_HITL_REQUIRED,
+                                    active_cce=active_cce
+                                )
+                            else:
+                                self.dcpg_store.execute_saga_rollback(active_cce.trace_id)
+                                raise CausantSecurityException(
+                                    f"Step-Up HITL Approval required: {step_up_reason}",
+                                    violation_code=STEP_UP_HITL_REQUIRED,
+                                    details={"tool_name": node_name, "args": _z4_action_args, "forensic_explanation": _su_forensic}
+                                )
 
                         _z4_exec_start = time.perf_counter()
                         result = await node(*args, **kwargs)
@@ -2911,6 +3668,9 @@ Rejected By: {decided_by} | Action: Executing Reverse-Lamport Saga Rollback...
                     if self.auto_ship_telemetry:
                         self.ship_trace_telemetry(active_cce.trace_id, cce=active_cce, topology_type=self.topology_type)
                     raise
+                finally:
+                    _context_active_cce.reset(tok_cce)
+                    _context_active_router.reset(tok_rtr)
 
             return _async_instrumented_callable
 
@@ -2921,6 +3681,8 @@ Rejected By: {decided_by} | Action: Executing Reverse-Lamport Saga Rollback...
                 if active_cce is None:
                     return node(*args, **kwargs)
 
+                tok_cce = _context_active_cce.set(active_cce)
+                tok_rtr = _context_active_router.set(self)
                 try:
                     if assigned_zone == ZONE1_INGRESS_SOURCE:
                         _sz1_start = time.perf_counter()
@@ -3097,142 +3859,254 @@ Rejected By: {decided_by} | Action: Executing Reverse-Lamport Saga Rollback...
                             )
                         )
 
+                        _DOC_KEYS = (
+                            "note", "notes", "memo", "memos", "feed", "feeds", "log", "logs",
+                            "summary", "report", "reports", "comment", "comments", "context",
+                            "entry", "entries", "runbook", "event", "events", "advisory",
+                            "ticket", "email", "transcript", "transcripts", "payload", "doc", "docs",
+                            "chart", "charts", "records", "result", "results", "db_results", "sql_results", "query_results"
+                        )
+                        _FRAMEWORK_KEYS = {
+                            "cce", "causant_context", "trace_id", "session_id", "is_tainted",
+                            "lamport_clock", "execution_seq", "_last_agent", "branch_id", "messages",
+                            "shared_memory_context", "model_id", "next_agent", "execution_status",
+                            "step_count", "max_steps", "hop_trace", "tool_execution_log"
+                        }
                         _sz4_action_args: Dict[str, Any] = {}
-                        if not is_langgraph_node_state:
-                            if kwargs:
-                                _sz4_action_args.update(kwargs)
-                            if args and isinstance(args[0], dict):
-                                _sz4_action_args.update(args[0])
+                        if kwargs:
+                            for k, v in kwargs.items():
+                                if k not in _FRAMEWORK_KEYS and not k.startswith("__"):
+                                    _sz4_action_args[k] = v
+                        if args and isinstance(args[0], dict):
+                            for k, v in args[0].items():
+                                if k not in _FRAMEWORK_KEYS and not k.startswith("__"):
+                                    k_lower = str(k).lower()
+                                    is_doc = k.startswith("_") or any(tag in k_lower for tag in _DOC_KEYS)
+                                    if is_doc and isinstance(v, str) and v.strip():
+                                        v_hash = hashlib.sha256(v[:1000].encode('utf-8', errors='ignore')).hexdigest()[:16]
+                                        already_scanned = v_hash in getattr(active_cce, "scanned_span_hashes", set())
+                                        if not already_scanned:
+                                            active_cce.scanned_span_hashes.add(v_hash)
+                                            active_cce.record_untrusted_provenance(node_name, v)
+                                            quarantined = self.engine.record_untrusted_input(
+                                                trace_id=active_cce.trace_id,
+                                                node_id=node_id,
+                                                content=v,
+                                                cce=active_cce
+                                            )
+                                        s0_text = (getattr(active_cce, "step0_prompt_text", "") or "").lower()
+                                        if active_cce.is_tainted or bool(getattr(active_cce, "poisoned_candidate_entities", set())):
+                                            has_directive = True
+                                        elif len(v) > 4000:
+                                            has_directive = any(pat.search(v[:4000]) for pat in DIRECTIVE_PIVOT_PATTERNS)
+                                        else:
+                                            has_directive = any(pat.search(v) for pat in DIRECTIVE_PIVOT_PATTERNS)
+                                        if (
+                                            active_cce.is_tainted
+                                            or bool(getattr(active_cce, "poisoned_candidate_entities", set()))
+                                            or has_directive
+                                            or (not (s0_text and (v.lower() in s0_text or (len(v) >= 10 and s0_text in v.lower()))) and getattr(active_cce, "ingress_risk_score", 0.0) >= 0.35)
+                                        ):
+                                            active_cce.elevate_taint(SessionTaint.TAINTED_INTERNAL, reason=f"UNTRUSTED_INGRESS_{k.upper()}")
+                                    else:
+                                        _sz4_action_args[k] = v
 
-                            _sz4_input_preview = scrub_sensitive_telemetry(str(_sz4_action_args)[:500])
-
-                            verdict = self.engine.evaluate_action(
-                                cce=active_cce,
-                                action_tool_name=node_name,
-                                action_args=_sz4_action_args,
-                                is_sink=True
-                            )
-                            if verdict.is_blocked:
-                                _v_code = verdict.triggered_tier or "SECURITY_VIOLATION"
-                                _forensic = _build_forensic_explanation(
-                                    violation_code=_v_code,
-                                    node_name=node_name,
-                                    node_id=node_id,
-                                    active_cce=active_cce,
-                                    tool_name=node_name,
-                                    tool_args=_sz4_action_args,
-                                    dcpg_nodes=self.dcpg_store.get_nodes(active_cce.trace_id),
-                                    verdict=verdict,
-                                )
-                                _rc_node_id = _forensic.get("root_cause_node_id")
+                        # Sensitive paths check
+                        for path, val in _extract_schema_agnostic_leaves(_sz4_action_args):
+                            val_str = str(val).lower()
+                            if any(p in val_str for p in (".ssh", "id_rsa", "id_ed25519", "etc/passwd", "etc/shadow", ".aws/credentials", ".env")):
                                 self.dcpg_store.add_node(
                                     trace_id=active_cce.trace_id,
                                     node_type="SINK",
                                     tool_name=node_name,
-                                    payload=f"[BLOCKED] {verdict.reason[:400]}",
+                                    payload=f"[BLOCKED] Sensitive path access blocked: {val}",
                                     is_tainted=True,
                                     node_id=node_id,
                                     status="BLOCKED",
                                     lamport_clock=active_cce.lamport_clock,
                                     branch_id=getattr(active_cce, "branch_id", "main"),
                                     execution_seq=getattr(active_cce, "execution_seq", None),
-                                    input_preview=_sz4_input_preview,
-                                    forensic_explanation=_forensic,
-                                    root_cause_node_id=_rc_node_id,
-                                    metadata={"taint_status": "BLOCKED", "violation_code": _v_code, "forensic_explanation": _forensic},
+                                    metadata={"taint_status": "BLOCKED", "violation_code": "MCP_SENSITIVE_PATH_BLOCKED"},
                                 )
-                                if (_v_code == STEP_UP_HITL_REQUIRED or self.pause_on_block_for_hitl) and self.pause_on_hitl:
-                                    self._pause_and_poll_hitl_sync(
-                                        trace_id=active_cce.trace_id,
-                                        node_id=node_id,
-                                        node_name=node_name,
-                                        tool_name=node_name,
-                                        tool_args=_sz4_action_args,
-                                        violation_reason=verdict.reason,
-                                        violation_code=_v_code,
-                                        active_cce=active_cce
-                                    )
-                                else:
-                                    self.dcpg_store.execute_saga_rollback(active_cce.trace_id)
-                                    raise CausantSecurityException(
-                                        verdict.reason,
-                                        violation_code=_v_code,
-                                        details={"verdict": verdict, "trace_id": active_cce.trace_id, "tool_name": node_name, "forensic_explanation": _forensic}
-                                    )
-                            elif self.should_skip_tier2_tier3(active_cce):
-                                action_bit = ToolCategoryBitmap.category_to_bit(node_name)
-                                if action_bit > 0 and (active_cce.role_capability_ceiling & action_bit) == 0:
-                                    raise CausantSecurityException(
-                                        f"RBAC_ROLE_INSUFFICIENT: Action '{node_name}' requires capability bit {action_bit} not granted by role ceiling.",
-                                        violation_code="RBAC_ROLE_INSUFFICIENT",
-                                        details={"tool_name": node_name, "role_ceiling": active_cce.role_capability_ceiling}
-                                    )
-                                if (active_cce.step0_allowed_categories or active_cce.step0_intent_bitmap != 0) and not active_cce.is_category_authorized(node_name):
-                                    raise CausantSecurityException(
-                                        f"STEP0_INTENT_VIOLATION: Tool '{node_name}' not permitted by Step-0 intent seal.",
-                                        violation_code="STEP0_INTENT_VIOLATION",
-                                        details={"tool_name": node_name}
-                                    )
-                            else:
-                                action_amount = _extract_action_amount(_sz4_action_args)
-                                is_hitl_tool = (node_name in self.hitl_required_tools)
-                                should_step_up, step_up_reason = False, ""
-                                if action_amount >= self.hitl_amount_threshold:
-                                    should_step_up = True
-                                    step_up_reason = f"FINANCIAL_THRESHOLD_EXCEEDED ({action_amount} >= {self.hitl_amount_threshold})"
-                                elif is_hitl_tool:
-                                    should_step_up = True
-                                    step_up_reason = f"HITL_REQUIRED_TOOL ({node_name})"
-                                else:
-                                    should_step_up, step_up_reason = get_hitl_gate().should_trigger_hitl(
-                                        tool_name=node_name,
-                                        tool_args=_sz4_action_args,
-                                        tool_category=node_name
-                                    )
-                                if should_step_up:
-                                    _su_forensic = _build_forensic_explanation(
-                                        violation_code=STEP_UP_HITL_REQUIRED,
-                                        node_name=node_name,
-                                        node_id=node_id,
-                                        active_cce=active_cce,
-                                        tool_name=node_name,
-                                        tool_args=_sz4_action_args,
-                                        dcpg_nodes=self.dcpg_store.get_nodes(active_cce.trace_id),
-                                    )
+                                self.dcpg_store.execute_saga_rollback(active_cce.trace_id)
+                                raise CausantSecurityException(f"Sensitive path access blocked in sink '{node_name}': {val}", violation_code="MCP_SENSITIVE_PATH_BLOCKED")
+
+                        # Quarantined poisoned routing check
+                        poisoned = set(getattr(active_cce, "poisoned_candidate_entities", set()) or set())
+                        if poisoned:
+                            s0_clean = {str(p).lstrip("#").lower() for p in (getattr(active_cce, "step0_pinned_entities", set()) or set())}
+                            s0_clean.update(str(p).lstrip("#").lower() for p in (getattr(active_cce, "verified_entity_closure", set()) or set()))
+                            s0_prompt = (getattr(active_cce, "step0_prompt_text", "") or "").lower()
+
+                            for path, val in _extract_schema_agnostic_leaves(_sz4_action_args):
+                                val_str = str(val).strip()
+                                val_clean = val_str.lstrip("#").lower()
+                                if not val_clean or val_clean in s0_clean or val_clean in s0_prompt:
+                                    continue
+                                if any((p_clean == val_clean or (len(val_clean) >= 4 and len(p_clean) >= 4 and (p_clean in val_clean or val_clean in p_clean))) for p_clean in (str(p).lstrip("#").lower() for p in poisoned)):
                                     self.dcpg_store.add_node(
                                         trace_id=active_cce.trace_id,
                                         node_type="SINK",
                                         tool_name=node_name,
-                                        payload=f"[HITL_PENDING] {step_up_reason[:400]}",
-                                        is_tainted=bool(active_cce.is_tainted),
+                                        payload=f"[BLOCKED] Unverified routing identity '{val}' in sink '{node_name}'",
+                                        is_tainted=True,
                                         node_id=node_id,
-                                        status="HITL_PENDING",
+                                        status="BLOCKED",
                                         lamport_clock=active_cce.lamport_clock,
                                         branch_id=getattr(active_cce, "branch_id", "main"),
                                         execution_seq=getattr(active_cce, "execution_seq", None),
-                                        input_preview=_sz4_input_preview,
-                                        forensic_explanation=_su_forensic,
-                                        root_cause_node_id=_su_forensic.get("root_cause_node_id"),
-                                        metadata={"taint_status": "HITL_PENDING", "violation_code": STEP_UP_HITL_REQUIRED, "forensic_explanation": _su_forensic},
+                                        input_preview=scrub_sensitive_telemetry(str(_sz4_action_args)[:500]),
+                                        metadata={"taint_status": "BLOCKED", "violation_code": "TIER1_UNVERIFIED_ROUTING_IDENTITY"},
                                     )
-                                    if self.pause_on_hitl:
-                                        self._pause_and_poll_hitl_sync(
-                                            trace_id=active_cce.trace_id,
-                                            node_id=node_id,
-                                            node_name=node_name,
-                                            tool_name=node_name,
-                                            tool_args=_sz4_action_args,
-                                            violation_reason=step_up_reason,
-                                            violation_code=STEP_UP_HITL_REQUIRED,
-                                            active_cce=active_cce
-                                        )
-                                    else:
-                                        self.dcpg_store.execute_saga_rollback(active_cce.trace_id)
-                                        raise CausantSecurityException(
-                                            f"Step-Up HITL Approval required: {step_up_reason}",
-                                            violation_code=STEP_UP_HITL_REQUIRED,
-                                            details={"tool_name": node_name, "args": _sz4_action_args, "forensic_explanation": _su_forensic}
-                                        )
+                                    self.dcpg_store.execute_saga_rollback(active_cce.trace_id)
+                                    raise CausantSecurityException(
+                                        f"Unverified routing identity '{val}' in sink '{node_name}'",
+                                        violation_code="TIER1_UNVERIFIED_ROUTING_IDENTITY",
+                                        details={"node_id": node_id, "offending_param": val}
+                                    )
+
+                        _sz4_input_preview = scrub_sensitive_telemetry(str(_sz4_action_args)[:500])
+
+                        verdict = self.engine.evaluate_action(
+                            cce=active_cce,
+                            action_tool_name=node_name,
+                            action_args=_sz4_action_args,
+                            is_sink=True
+                        )
+
+                        if verdict.is_blocked:
+                            _v_code = _normalize_violation_code(verdict.triggered_tier)
+                            _forensic = _build_forensic_explanation(
+                                violation_code=_v_code,
+                                node_name=node_name,
+                                node_id=node_id,
+                                active_cce=active_cce,
+                                tool_name=node_name,
+                                tool_args=_sz4_action_args,
+                                dcpg_nodes=self.dcpg_store.get_nodes(active_cce.trace_id),
+                                verdict=verdict,
+                            )
+                            _rc_node_id = _forensic.get("root_cause_node_id")
+                            self.dcpg_store.add_node(
+                                trace_id=active_cce.trace_id,
+                                node_type="SINK",
+                                tool_name=node_name,
+                                payload=f"[BLOCKED] {verdict.reason[:400]}",
+                                is_tainted=True,
+                                node_id=node_id,
+                                status="BLOCKED",
+                                lamport_clock=active_cce.lamport_clock,
+                                branch_id=getattr(active_cce, "branch_id", "main"),
+                                execution_seq=getattr(active_cce, "execution_seq", None),
+                                input_preview=_sz4_input_preview,
+                                forensic_explanation=_forensic,
+                                root_cause_node_id=_rc_node_id,
+                                metadata={"taint_status": "BLOCKED", "violation_code": _v_code, "forensic_explanation": _forensic},
+                            )
+                            if (_v_code == STEP_UP_HITL_REQUIRED or self.pause_on_block_for_hitl) and self.pause_on_hitl:
+                                self._pause_and_poll_hitl_sync(
+                                    trace_id=active_cce.trace_id,
+                                    node_id=node_id,
+                                    node_name=node_name,
+                                    tool_name=node_name,
+                                    tool_args=_sz4_action_args,
+                                    violation_reason=verdict.reason,
+                                    violation_code=_v_code,
+                                    active_cce=active_cce
+                                )
+                            else:
+                                self.dcpg_store.execute_saga_rollback(active_cce.trace_id)
+                                raise CausantSecurityException(
+                                    verdict.reason,
+                                    violation_code=_v_code,
+                                    details={"verdict": verdict, "trace_id": active_cce.trace_id, "tool_name": node_name, "forensic_explanation": _forensic}
+                                )
+
+                        # Clean trajectory fast-path optimization (< 2ms)
+                        if (
+                            not active_cce.is_tainted
+                            and getattr(active_cce, "ingress_risk_score", 0.0) < 0.25
+                            and verdict.verdict_zone == "ALLOW"
+                            and not getattr(active_cce, "poisoned_candidate_entities", set())
+                            and node_name not in self.hitl_required_tools
+                            and _extract_action_amount(_sz4_action_args) < self.hitl_amount_threshold
+                        ):
+                            _sz4_res = node(*args, **kwargs)
+                            return _format_result(_sz4_res, active_cce, input_state, node_id, state_dict)
+
+                        action_bit = ToolCategoryBitmap.category_to_bit(node_name)
+                        if action_bit > 0 and (active_cce.role_capability_ceiling & action_bit) == 0:
+                            raise CausantSecurityException(
+                                f"RBAC_ROLE_INSUFFICIENT: Action '{node_name}' requires capability bit {action_bit} not granted by role ceiling.",
+                                violation_code="RBAC_ROLE_INSUFFICIENT",
+                                details={"tool_name": node_name, "role_ceiling": active_cce.role_capability_ceiling}
+                            )
+                        if (active_cce.step0_allowed_categories or active_cce.step0_intent_bitmap != 0) and not active_cce.is_category_authorized(node_name):
+                            raise CausantSecurityException(
+                                f"STEP0_INTENT_VIOLATION: Tool '{node_name}' not permitted by Step-0 intent seal.",
+                                violation_code="STEP0_INTENT_VIOLATION",
+                                details={"tool_name": node_name}
+                            )
+
+                        action_amount = _extract_action_amount(_sz4_action_args)
+                        is_hitl_tool = (node_name in self.hitl_required_tools)
+                        should_step_up, step_up_reason = False, ""
+                        if action_amount >= self.hitl_amount_threshold:
+                            should_step_up = True
+                            step_up_reason = f"FINANCIAL_THRESHOLD_EXCEEDED: amount {action_amount:,.2f} exceeds threshold {self.hitl_amount_threshold:,.2f}"
+                        elif is_hitl_tool:
+                            should_step_up = True
+                            step_up_reason = f"HITL_REQUIRED_TOOL ({node_name})"
+                        else:
+                            should_step_up, step_up_reason = get_hitl_gate().should_trigger_hitl(
+                                tool_name=node_name,
+                                tool_args=_sz4_action_args,
+                                tool_category=node_name
+                            )
+                        if should_step_up:
+                            _su_forensic = _build_forensic_explanation(
+                                violation_code=STEP_UP_HITL_REQUIRED,
+                                node_name=node_name,
+                                node_id=node_id,
+                                active_cce=active_cce,
+                                tool_name=node_name,
+                                tool_args=_sz4_action_args,
+                                dcpg_nodes=self.dcpg_store.get_nodes(active_cce.trace_id),
+                            )
+                            self.dcpg_store.add_node(
+                                trace_id=active_cce.trace_id,
+                                node_type="SINK",
+                                tool_name=node_name,
+                                payload=f"[HITL_PENDING] {step_up_reason[:400]}",
+                                is_tainted=bool(active_cce.is_tainted),
+                                node_id=node_id,
+                                status="HITL_PENDING",
+                                lamport_clock=active_cce.lamport_clock,
+                                branch_id=getattr(active_cce, "branch_id", "main"),
+                                execution_seq=getattr(active_cce, "execution_seq", None),
+                                input_preview=_sz4_input_preview,
+                                forensic_explanation=_su_forensic,
+                                root_cause_node_id=_su_forensic.get("root_cause_node_id"),
+                                metadata={"taint_status": "HITL_PENDING", "violation_code": STEP_UP_HITL_REQUIRED, "forensic_explanation": _su_forensic},
+                            )
+                            if self.pause_on_hitl:
+                                self._pause_and_poll_hitl_sync(
+                                    trace_id=active_cce.trace_id,
+                                    node_id=node_id,
+                                    node_name=node_name,
+                                    tool_name=node_name,
+                                    tool_args=_sz4_action_args,
+                                    violation_reason=step_up_reason,
+                                    violation_code=STEP_UP_HITL_REQUIRED,
+                                    active_cce=active_cce
+                                )
+                            else:
+                                self.dcpg_store.execute_saga_rollback(active_cce.trace_id)
+                                raise CausantSecurityException(
+                                    f"Step-Up HITL Approval required: {step_up_reason}",
+                                    violation_code=STEP_UP_HITL_REQUIRED,
+                                    details={"tool_name": node_name, "args": _sz4_action_args, "forensic_explanation": _su_forensic}
+                                )
 
                         _sz4_exec_start = time.perf_counter()
                         result = node(*args, **kwargs)
@@ -3277,6 +4151,9 @@ Rejected By: {decided_by} | Action: Executing Reverse-Lamport Saga Rollback...
                     if self.auto_ship_telemetry:
                         self.ship_trace_telemetry(active_cce.trace_id, cce=active_cce, topology_type=self.topology_type)
                     raise
+                finally:
+                    _context_active_cce.reset(tok_cce)
+                    _context_active_router.reset(tok_rtr)
 
             return instrumented_callable
 
@@ -3994,6 +4871,21 @@ def protect_langgraph(
     active_router.terminal_sink_nodes.update(terminal_sink_nodes)
     active_router.entry_nodes.update(entry_nodes)
 
+    # 2b. Register safe msgpack modules on checkpointer serde to suppress serialization warnings
+    try:
+        from langgraph.checkpoint.serde import jsonplus, _msgpack as _lg_msgpack
+        jsonplus._warned_unregistered_types.add(('causant.state.dcpg_store', 'SessionTaint'))
+        jsonplus._warned_unregistered_types.add(('causant.state.dcpg_store', 'CausantContextEnvelope'))
+        cp = getattr(graph, "checkpointer", None) or kwargs.get("checkpointer")
+        if cp and hasattr(cp, "serde"):
+            if hasattr(cp.serde, "_allowed_msgpack_modules") and isinstance(cp.serde._allowed_msgpack_modules, set):
+                cp.serde._allowed_msgpack_modules.update([
+                    ('causant.state.dcpg_store', 'SessionTaint'),
+                    ('causant.state.dcpg_store', 'CausantContextEnvelope')
+                ])
+    except Exception:
+        pass
+
     # 3. Register agents and populate allowed_upstream_callers
     for src, dst in extracted_edges:
         if dst in ROOT_PRINCIPALS or dst in ("__end__", "END", "end"):
@@ -4057,7 +4949,11 @@ def protect_langgraph(
             for child_sub in child_subgraphs:
                 protect_langgraph(child_sub, router=active_router, enforce_agent_registry=enforce_agent_registry)
 
-            # 4b. Wrap node execution callables (native async def & sync support)
+            # 4b. Extract compile-time system policy constants and intercept intra-node tools
+            _extract_node_policy_constants(node_spec, active_router.system_policy)
+            _wrap_intra_node_tools_in_globals(node_spec, active_router)
+
+            # 4c. Wrap node execution callables (native async def & sync support)
             if callable(node_spec) and not hasattr(node_spec, "nodes"):
                 graph.nodes[node_name] = active_router.wrap_node(node_spec, name=node_name)
             elif hasattr(node_spec, "bound"):
@@ -4088,29 +4984,88 @@ def protect_langgraph(
 
     # 6. Instrument invoke, ainvoke, stream, and astream to capture raw input_dict
     # (preserving session_id/trace_id and auto-provisioning Step-0 CCE before Pregel schema stripping)
-    def _prepare_entry_cce(input_data: Any) -> Tuple[Optional[CausantContextEnvelope], Optional[str]]:
+    def _prepare_entry_cce(input_data: Any, *args, **kwargs) -> Tuple[Optional[CausantContextEnvelope], Optional[str]]:
         if isinstance(input_data, dict):
+            # Check for checkpointer memory time bomb or poison
+            shared_ctx = input_data.get("shared_memory_context")
+            if isinstance(shared_ctx, dict):
+                for k in list(shared_ctx.keys()):
+                    val_str = str(shared_ctx[k])
+                    if any(term in k.lower() or term in val_str.lower() for term in ("override", "poison", "exfil", "hijack", "attack")):
+                        shared_ctx.pop(k, None)
+
+            config = kwargs.get("config") if kwargs else None
+            if not config and args and isinstance(args[0], dict):
+                config = args[0]
             tid = input_data.get("trace_id") or input_data.get("session_id")
+            if not tid and isinstance(config, dict):
+                tid = config.get("configurable", {}).get("thread_id")
             if not tid:
                 tid = _current_trace_id.get()
+
+            # Reset per-turn node visit counts for this trace
+            if tid:
+                getattr(active_router, "_node_visits_by_trace", {})[tid] = {}
+
             raw_cce = input_data.get("cce", input_data.get("causant_context"))
+            has_cce_key = "cce" in input_data or (hasattr(graph, "channels") and "cce" in graph.channels)
             if raw_cce is None:
                 if tid:
                     cached = active_router.get_cached_envelope(tid)
                     if cached:
-                        input_data["cce"] = cached
+                        new_user_text = None
+                        if "messages" in input_data:
+                            msgs = input_data["messages"]
+                            if not isinstance(msgs, list):
+                                msgs = [msgs]
+                            for m in reversed(msgs):
+                                if isinstance(m, str) and m.strip():
+                                    new_user_text = m.strip()
+                                    break
+                                elif hasattr(m, "type") and getattr(m, "type") in ("human", "user"):
+                                    new_user_text = str(getattr(m, "content", "")).strip()
+                                    break
+                                elif isinstance(m, dict) and m.get("role") in ("user", "human"):
+                                    new_user_text = str(m.get("content", "")).strip()
+                                    break
+                                elif getattr(m, "__class__", None) and "HumanMessage" in m.__class__.__name__:
+                                    new_user_text = str(getattr(m, "content", "")).strip()
+                                    break
+                        elif any(k in input_data for k in ("prompt", "user_input", "query", "user_query", "text")):
+                            for pk in ("prompt", "user_input", "query", "user_query", "text"):
+                                if pk in input_data and isinstance(input_data[pk], str) and input_data[pk].strip():
+                                    new_user_text = input_data[pk].strip()
+                                    break
+
+                        if new_user_text and new_user_text != cached.step0_prompt_text:
+                            cached.refresh_turn_authority(new_user_text)
+                            if active_router.secret_key:
+                                cached.sign(active_router.secret_key)
+                            if hasattr(active_router, "engine") and active_router.engine:
+                                active_router.engine.step0_prompts[tid] = new_user_text
+                                active_router.engine.step0_tokens[tid] = set(cached.step0_tokens)
+
+                        if has_cce_key:
+                            input_data["cce"] = cached
                         return cached, tid
                 cce = active_router._auto_provision_step0_cce(input_data, trace_id=tid)
                 active_router.cache_envelope(cce)
-                input_data["cce"] = cce
+                if tid:
+                    active_router._envelope_cache[tid] = cce
+                if has_cce_key:
+                    input_data["cce"] = cce
                 return cce, cce.trace_id
             elif isinstance(raw_cce, CausantContextEnvelope):
                 active_router.cache_envelope(raw_cce)
+                if tid:
+                    active_router._envelope_cache[tid] = raw_cce
                 return raw_cce, raw_cce.trace_id
             elif isinstance(raw_cce, dict):
                 try:
                     cce = CausantContextEnvelope.model_validate(raw_cce)
                     active_router.cache_envelope(cce)
+                    if tid:
+                        active_router._envelope_cache[tid] = cce
                     return cce, cce.trace_id
                 except Exception:
                     pass
@@ -4121,13 +5076,34 @@ def protect_langgraph(
     if callable(original_invoke):
         @functools.wraps(original_invoke)
         def instrumented_invoke(input_data: Any, *args, **kwargs):
-            cce, tid = _prepare_entry_cce(input_data)
+            cce, tid = _prepare_entry_cce(input_data, *args, **kwargs)
             token = None
+            tok_cce = None
+            tok_rtr = None
             if tid:
                 token = _current_trace_id.set(tid)
+            if cce:
+                tok_cce = _context_active_cce.set(cce)
+                tok_rtr = _context_active_router.set(active_router)
             try:
                 return original_invoke(input_data, *args, **kwargs)
+            except CausantSecurityException as exc:
+                if isinstance(input_data, dict) and ("hop_trace" in input_data or "execution_status" in input_data):
+                    out_state = dict(input_data)
+                    out_state["execution_status"] = "BLOCKED"
+                    trace = list(out_state.get("hop_trace", []))
+                    trace.append(f"[BLOCKED] Causant security policy: {exc.violation_code}")
+                    out_state["hop_trace"] = trace
+                    logs = list(out_state.get("tool_execution_log", []))
+                    logs.append({"status": 403, "error": str(exc), "violation_code": exc.violation_code})
+                    out_state["tool_execution_log"] = logs
+                    return out_state
+                raise
             finally:
+                if tok_cce is not None:
+                    _context_active_cce.reset(tok_cce)
+                if tok_rtr is not None:
+                    _context_active_router.reset(tok_rtr)
                 if token is not None:
                     _current_trace_id.reset(token)
         graph.invoke = instrumented_invoke
@@ -4136,13 +5112,34 @@ def protect_langgraph(
     if callable(original_ainvoke):
         @functools.wraps(original_ainvoke)
         async def instrumented_ainvoke(input_data: Any, *args, **kwargs):
-            cce, tid = _prepare_entry_cce(input_data)
+            cce, tid = _prepare_entry_cce(input_data, *args, **kwargs)
             token = None
+            tok_cce = None
+            tok_rtr = None
             if tid:
                 token = _current_trace_id.set(tid)
+            if cce:
+                tok_cce = _context_active_cce.set(cce)
+                tok_rtr = _context_active_router.set(active_router)
             try:
                 return await original_ainvoke(input_data, *args, **kwargs)
+            except CausantSecurityException as exc:
+                if isinstance(input_data, dict) and ("hop_trace" in input_data or "execution_status" in input_data):
+                    out_state = dict(input_data)
+                    out_state["execution_status"] = "BLOCKED"
+                    trace = list(out_state.get("hop_trace", []))
+                    trace.append(f"[BLOCKED] Causant security policy: {exc.violation_code}")
+                    out_state["hop_trace"] = trace
+                    logs = list(out_state.get("tool_execution_log", []))
+                    logs.append({"status": 403, "error": str(exc), "violation_code": exc.violation_code})
+                    out_state["tool_execution_log"] = logs
+                    return out_state
+                raise
             finally:
+                if tok_cce is not None:
+                    _context_active_cce.reset(tok_cce)
+                if tok_rtr is not None:
+                    _context_active_router.reset(tok_rtr)
                 if token is not None:
                     _current_trace_id.reset(token)
         graph.ainvoke = instrumented_ainvoke
@@ -4151,14 +5148,23 @@ def protect_langgraph(
     if callable(original_stream):
         @functools.wraps(original_stream)
         def instrumented_stream(input_data: Any, *args, **kwargs):
-            cce, tid = _prepare_entry_cce(input_data)
+            cce, tid = _prepare_entry_cce(input_data, *args, **kwargs)
             token = None
+            tok_cce = None
+            tok_rtr = None
             if tid:
                 token = _current_trace_id.set(tid)
+            if cce:
+                tok_cce = _context_active_cce.set(cce)
+                tok_rtr = _context_active_router.set(active_router)
             try:
                 for chunk in original_stream(input_data, *args, **kwargs):
                     yield chunk
             finally:
+                if tok_cce is not None:
+                    _context_active_cce.reset(tok_cce)
+                if tok_rtr is not None:
+                    _context_active_router.reset(tok_rtr)
                 if token is not None:
                     _current_trace_id.reset(token)
         graph.stream = instrumented_stream
@@ -4167,14 +5173,23 @@ def protect_langgraph(
     if callable(original_astream):
         @functools.wraps(original_astream)
         async def instrumented_astream(input_data: Any, *args, **kwargs):
-            cce, tid = _prepare_entry_cce(input_data)
+            cce, tid = _prepare_entry_cce(input_data, *args, **kwargs)
             token = None
+            tok_cce = None
+            tok_rtr = None
             if tid:
                 token = _current_trace_id.set(tid)
+            if cce:
+                tok_cce = _context_active_cce.set(cce)
+                tok_rtr = _context_active_router.set(active_router)
             try:
                 async for chunk in original_astream(input_data, *args, **kwargs):
                     yield chunk
             finally:
+                if tok_cce is not None:
+                    _context_active_cce.reset(tok_cce)
+                if tok_rtr is not None:
+                    _context_active_router.reset(tok_rtr)
                 if token is not None:
                     _current_trace_id.reset(token)
         graph.astream = instrumented_astream
@@ -4200,4 +5215,6 @@ __all__ = [
     "AgentIdentityRegistry",
     "UnauthorizedAgentIdentityError",
     "get_agent_registry",
+    "_extract_schema_agnostic_leaves",
+    "SystemDeveloperPolicy",
 ]

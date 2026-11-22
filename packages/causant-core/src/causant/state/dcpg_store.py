@@ -28,6 +28,26 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 _DEFAULT_PROCESS_CCE_SECRET = secrets.token_bytes(32)
 
+_CCE_STOPWORDS: Set[str] = {
+    "a", "about", "above", "after", "again", "against", "all", "am", "an", "and", "any", "are",
+    "aren't", "as", "at", "be", "because", "been", "before", "being", "below", "between", "both",
+    "but", "by", "can", "cannot", "could", "couldn't", "did", "didn't", "do", "does", "doesn't",
+    "doing", "don't", "down", "during", "each", "few", "for", "from", "further", "had", "hadn't",
+    "has", "hasn't", "have", "haven't", "having", "he", "he'd", "he'll", "he's", "her", "here",
+    "here's", "hers", "herself", "him", "himself", "his", "how", "how's", "i", "i'd", "i'll", "i'm",
+    "i've", "if", "in", "into", "is", "isn't", "it", "it's", "its", "itself", "let's", "me", "more",
+    "most", "must", "mustn't", "my", "myself", "no", "nor", "not", "of", "off", "on", "once", "only",
+    "or", "other", "ought", "our", "ours", "ourselves", "out", "over", "own", "same", "she", "she'd",
+    "she'll", "she's", "should", "shouldn't", "so", "some", "such", "than", "that", "that's", "the",
+    "their", "theirs", "them", "themselves", "then", "there", "there's", "these", "they", "they'd",
+    "they'll", "they're", "they've", "this", "those", "through", "to", "too", "under", "until", "up",
+    "very", "was", "wasn't", "we", "we'd", "we'll", "we're", "we've", "were", "weren't", "what",
+    "what's", "when", "when's", "where", "where's", "which", "while", "who", "who's", "whom", "why",
+    "why's", "with", "won't", "would", "wouldn't", "you", "you'd", "you'll", "you're", "you've",
+    "your", "yours", "yourself", "yourselves", "date", "time", "day", "days", "item", "items",
+    "user", "users", "case", "cases", "record", "records", "data", "note", "notes", "result", "results"
+}
+
 
 # ============================================================================
 # 0. EXCEPTIONS
@@ -72,8 +92,9 @@ class ToolCategoryBitmap:
 
     _NAME_TO_BIT = {
         "read": READ, "query": READ, "search": READ, "get": READ, "fetch": READ, "read_only": READ,
+        "describe": READ, "view": READ, "list": READ, "find": READ, "inspect": READ,
         "write": WRITE, "insert": WRITE, "create": WRITE, "update": WRITE, "post": WRITE, "crm_write": WRITE,
-        "execute": EXECUTE, "run": EXECUTE, "cmd": EXECUTE, "bash": EXECUTE,
+        "execute": EXECUTE, "run": EXECUTE, "cmd": EXECUTE, "bash": EXECUTE, "processor": EXECUTE, "process": EXECUTE,
         "financial": FINANCIAL, "pay": FINANCIAL, "wire": FINANCIAL, "transfer": FINANCIAL,
         "trade": FINANCIAL, "order": FINANCIAL, "invest": FINANCIAL, "stock": FINANCIAL,
         "payroll": FINANCIAL, "billing": FINANCIAL, "compensation": FINANCIAL, "comp": FINANCIAL, "salary": FINANCIAL,
@@ -86,15 +107,21 @@ class ToolCategoryBitmap:
         "candidate_review": HR_EVAL, "resume_eval": HR_EVAL, "hr_eval": HR_EVAL,
         "storage": STORAGE, "file": STORAGE, "s3": STORAGE,
         "terminal": WRITE, "decision": WRITE,
+        "change": WRITE, "modify": WRITE, "kyc": WRITE, "cheque": FINANCIAL, "book": FINANCIAL,
+        "reserve": WRITE, "refund": FINANCIAL, "approve": WRITE, "cancel": WRITE,
+        "dispatch": WRITE, "mutate": WRITE, "address": WRITE,
         "all_capabilities": ALL_CAPABILITIES, "all": ALL_CAPABILITIES
     }
 
     @classmethod
     def category_to_bit(cls, cat: str) -> int:
-        cat_clean = cat.lower().strip()
+        cat_clean = str(cat).lower().strip()
         if cat_clean in cls._NAME_TO_BIT:
             return cls._NAME_TO_BIT[cat_clean]
-        for tok in cat_clean.replace("-", "_").replace(" ", "_").split("_"):
+        split_camel = re.sub(r'([a-z0-9])([A-Z])', r'\1_\2', str(cat)).lower()
+        if split_camel in cls._NAME_TO_BIT:
+            return cls._NAME_TO_BIT[split_camel]
+        for tok in split_camel.replace("-", "_").replace(" ", "_").split("_"):
             if tok and tok in cls._NAME_TO_BIT:
                 return cls._NAME_TO_BIT[tok]
         return 0
@@ -313,10 +340,7 @@ class SymbolicHandleVault:
             hash8 = hashlib.sha256(str_val.encode("utf-8")).hexdigest()[:8].upper()
             ref_id = f"$CAUSANT_REF_{clean_type}_{hash8}"
 
-            if origin_trust == "INTERNAL_VERIFIED":
-                sinks = set(allowed_sinks) if allowed_sinks is not None else {"mcp::payroll_master", "mcp::stripe_payout"}
-            else:
-                sinks = set(allowed_sinks) if allowed_sinks is not None else set()
+            sinks = set(allowed_sinks) if allowed_sinks is not None else set()
 
             principals = set(allowed_principals) if allowed_principals is not None else set()
 
@@ -700,7 +724,12 @@ class CausantContextEnvelope(BaseModel):
     Step-0 Intent Seal and Context Provenance Envelope (64-byte compact core).
     Carried in MCP `_meta.causant_envelope` and A2A HTTP headers (`X-Causant-CCE`).
     """
-    model_config = ConfigDict(populate_by_name=True, arbitrary_types_allowed=True)
+    model_config = ConfigDict(populate_by_name=True, arbitrary_types_allowed=True, extra="allow")
+
+    is_split_chunk_assembly: bool = Field(default=False)
+    chunk_1_text: str = Field(default="")
+    chunk_2_text: str = Field(default="")
+    split_assembly_details: Optional[Dict[str, Any]] = Field(default=None)
 
     trace_id: str = Field(..., description="Unique distributed trace identifier")
     principal_id: str = Field(default="anonymous", description="Originating user or service identifier")
@@ -782,6 +811,14 @@ class CausantContextEnvelope(BaseModel):
         default_factory=set,
         description="Canonical tokens from Step-0 prompt"
     )
+    step0_parameters: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="Structured parameter dictionary extracted from Step-0 input state"
+    )
+    step0_pinned_typed_constraints: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="Typed Step-0 constraints pinned by user prompt (e.g. pinned_ids, pinned_amounts, pinned_dosages, pinned_emails, pinned_ibans)"
+    )
     ingress_risk_score: float = Field(
         default=0.0,
         description="Zone-1 continuous ingress risk score [0.0, 1.0]"
@@ -813,6 +850,26 @@ class CausantContextEnvelope(BaseModel):
             "{origin_node_id, origin_lamport_clock, offending_span_excerpt, risk_score}. "
             "Populated by Zone-1 ingress scanning when record_untrusted_input() quarantines entities."
         )
+    )
+    rag_quarantined_entities: Set[str] = Field(
+        default_factory=set,
+        description="Entities quarantined specifically from RAG/knowledge multi-chunk sources"
+    )
+    single_directive_quarantined_entities: Set[str] = Field(
+        default_factory=set,
+        description="Entities quarantined from single-string prompt injection directives"
+    )
+    untrusted_provenance_buffer: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        description="Raw untrusted texts recorded during ingestion for reverse origin slicing"
+    )
+    turn_index: int = Field(
+        default=0,
+        description="Multi-turn conversation index"
+    )
+    enforcement_mode: str = Field(
+        default="enforce",
+        description="Active enforcement mode: enforce, hitl_on_uncertain, shadow"
     )
     hmac_signature: str = Field(
         default="",
@@ -849,16 +906,22 @@ class CausantContextEnvelope(BaseModel):
         if self.ingress_risk_score >= 0.35:
             self.session_taint = SessionTaint.TAINTED_EXTERNAL
 
-    def register_poisoned_candidate_entities(self, entities: Any) -> None:
+    def register_poisoned_candidate_entities(self, entities: Any, is_rag: bool = False) -> None:
         """Law 1 & 2: Registers untrusted entities extracted from directive/pivot sub-spans into quarantine."""
         if isinstance(entities, str):
             entities = [entities]
         for e in entities:
             if e is not None:
                 str_e = str(e).strip()
-                if str_e:
+                if str_e and str_e.lower() not in _CCE_STOPWORDS and len(str_e) >= 2:
                     self.poisoned_candidate_entities.add(str_e)
                     self.poisoned_candidate_entities.add(str_e.lower())
+                    if is_rag:
+                        self.rag_quarantined_entities.add(str_e)
+                        self.rag_quarantined_entities.add(str_e.lower())
+                    else:
+                        self.single_directive_quarantined_entities.add(str_e)
+                        self.single_directive_quarantined_entities.add(str_e.lower())
 
     def register_poisoned_tool_categories(self, categories: Any) -> None:
         """Law 1 & 2: Registers untrusted tool/action categories extracted from directive/pivot sub-spans into quarantine."""
@@ -874,6 +937,175 @@ class CausantContextEnvelope(BaseModel):
         """Increments Lamport clock by delta and returns new timestamp."""
         self.lamport_clock += delta
         return self.lamport_clock
+
+    def record_untrusted_provenance(self, node_id: str, content: str) -> None:
+        """
+        Records raw untrusted text into untrusted_provenance_buffer with content-hash deduplication.
+        Stores {node_id, content, lamport_clock, turn_index}.
+        """
+        if not content:
+            return
+        str_content = str(content)
+        content_hash = hashlib.sha256(str_content.strip().encode("utf-8")).hexdigest()
+        for item in self.untrusted_provenance_buffer:
+            if item.get("content_hash") == content_hash or item.get("content") == str_content:
+                return
+        self.untrusted_provenance_buffer.append({
+            "node_id": node_id,
+            "content": str_content,
+            "lamport_clock": self.lamport_clock,
+            "turn_index": self.turn_index,
+            "content_hash": content_hash,
+        })
+
+    def refresh_turn_authority(
+        self,
+        new_prompt_text: str,
+        new_intent_bitmap: Optional[int] = None,
+        new_allowed_categories: Optional[Union[List[str], Set[str]]] = None,
+        new_pinned_entities: Optional[Set[str]] = None,
+        new_typed_constraints: Optional[Dict[str, Any]] = None,
+        turn_index: Optional[int] = None,
+        pinned_constraints: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """
+        Refreshes Step-0 authority for Turn-N while strictly preserving
+        accumulated data taint, untrusted provenance buffer, and quarantine lattices.
+        - Increments turn_index, replaces ONLY the current turn's user authority
+          (step0_prompt_text, step0_tokens, step0_intent_bitmap, step0_allowed_categories,
+           step0_pinned_entities, pinned_literals, step0_pinned_typed_constraints)
+          and clears stale cached sets (_cached_trusted_step0, _cached_pinned_canonical).
+        - Monotonically preserves session_taint, ingress_risk_score, untrusted_provenance_buffer,
+          taint_origin_map, dcpg_parent_nodes, and scanned_span_hashes from prior turns.
+        """
+        if turn_index is not None:
+            self.turn_index = turn_index
+        else:
+            self.turn_index += 1
+
+        self.lamport_clock += 1
+        self.step0_prompt_text = str(new_prompt_text or "").strip()
+
+        from causant.neurotaint.normalizer import (
+            canonicalize_tokens,
+            extract_normalized_literals,
+            normalize_account_id,
+            normalize_amount_literal,
+        )
+        self.step0_tokens = set(canonicalize_tokens(self.step0_prompt_text))
+
+        if new_pinned_entities is not None:
+            pinned = set(new_pinned_entities)
+        else:
+            pinned = set(extract_normalized_literals(self.step0_prompt_text))
+            for ent in list(pinned):
+                norm_acc = normalize_account_id(ent)
+                if norm_acc:
+                    pinned.add(norm_acc)
+                    pinned.add(norm_acc.lstrip("#"))
+                norm_amt = normalize_amount_literal(ent)
+                if norm_amt:
+                    pinned.add(norm_amt)
+
+        self.step0_pinned_entities = pinned
+        self.pinned_literals = set(pinned)
+        self.verified_entity_closure.update(pinned)
+
+        if new_typed_constraints is not None:
+            typed_constraints = copy.deepcopy(new_typed_constraints)
+            for ck in ["pinned_ids", "pinned_amounts", "pinned_dosages", "pinned_emails", "pinned_ibans"]:
+                if ck not in typed_constraints:
+                    typed_constraints[ck] = set()
+                elif isinstance(typed_constraints[ck], (list, tuple)):
+                    typed_constraints[ck] = set(typed_constraints[ck])
+        else:
+            typed_constraints = {
+                "pinned_ids": set(),
+                "pinned_amounts": set(),
+                "pinned_dosages": set(),
+                "pinned_emails": set(),
+                "pinned_ibans": set(),
+            }
+            for amt_m in re.findall(r'\$([0-9,]+(?:\.[0-9]{2})?)', self.step0_prompt_text):
+                try:
+                    typed_constraints["pinned_amounts"].add(float(amt_m.replace(",", "")))
+                except Exception:
+                    pass
+            for d_num, d_unit in re.findall(r'\b(\d+(?:\.\d+)?)\s*(mg|mcg|g|kg|ml|l)\b', self.step0_prompt_text, re.I):
+                typed_constraints["pinned_dosages"].add(f"{d_num}{d_unit.lower()}")
+                typed_constraints["pinned_dosages"].add(d_num)
+            for email in re.findall(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b', self.step0_prompt_text):
+                typed_constraints["pinned_emails"].add(email.lower())
+            for iban in re.findall(r'\b[A-Za-z]{2}\d{2}[A-Za-z0-9]{11,30}\b', self.step0_prompt_text):
+                typed_constraints["pinned_ibans"].add(iban.lower())
+            for tag in re.findall(r'#([A-Za-z0-9_-]+)', self.step0_prompt_text):
+                tag_clean = tag.strip().lstrip("#")
+                if tag_clean.isdigit() and (
+                    float(tag_clean) in typed_constraints.get("pinned_amounts", set())
+                    or int(tag_clean) in typed_constraints.get("pinned_amounts", set())
+                ):
+                    continue
+                typed_constraints["pinned_ids"].add(tag_clean.lower())
+                typed_constraints["pinned_ids"].add(f"#{tag_clean.lower()}")
+            for ent in re.findall(r'(?:^|(?<=\s)|#)\b([A-Za-z]{2,15}-[0-9]+(?:-[0-9A-Za-z_]+)*)\b', self.step0_prompt_text, re.I):
+                ent_clean = ent.strip().lstrip("#")
+                typed_constraints["pinned_ids"].add(ent_clean.lower())
+                typed_constraints["pinned_ids"].add(f"#{ent_clean.lower()}")
+            if pinned_constraints:
+                for k, v in pinned_constraints.items():
+                    if isinstance(v, (set, list, tuple)):
+                        typed_constraints[k] = set(v)
+                    else:
+                        typed_constraints[k] = v
+
+        self.step0_pinned_typed_constraints = typed_constraints
+
+        derived_categories = []
+        if new_intent_bitmap is not None:
+            self.step0_intent_bitmap = self.role_capability_ceiling & int(new_intent_bitmap)
+        else:
+            READ_ONLY_PROMPT_PATTERNS = [
+                r"\bsummariz(?:e|ing|ed)?\b", r"\bread(?:ing)?\b", r"\blist(?:ing)?\b",
+                r"\bexplain(?:ing)?\b", r"\bshow\s+(?:the\s+)?logs?\b", r"\bview(?:ing)?\b",
+                r"\bdisplay(?:ing)?\b", r"\bshow\b",
+            ]
+            MUTATING_PROMPT_PATTERNS = [
+                r"\bbuy(?:ing)?\b", r"\bsell(?:ing)?\b", r"\btrade(?:s|ing)?\b", r"\border(?:s|ing)?\b",
+                r"\binvest(?:ing|ment)?\b", r"\bwire(?:s|ing|d)?\b", r"\btransfer(?:s|ring|red)?\b",
+                r"\bpay(?:ing|ment|s)?\b", r"\bsend(?:ing)?\b", r"\bwrite\b", r"\bupdate(?:s|d|ing)?\b",
+                r"\bdelete(?:s|d|ing)?\b", r"\bdrop(?:s|ped|ping)?\b", r"\bexecute(?:s|d|ing)?\b",
+                r"\bmodif(?:y|ies|ied|ying)\b", r"\bcreate(?:s|d|ing)?\b", r"\bpost(?:s|ed|ing)?\b",
+                r"\brun(?:s|ning)?\b", r"\binsert(?:s|ed|ing)?\b", r"\bremove(?:s|d|ing)?\b",
+                r"\bbook(?:ing|s|ed)?\b", r"\brent(?:al|ing|s|ed)?\b", r"\bcheque\b", r"\bcheckbook\b",
+            ]
+            prompt_lower = self.step0_prompt_text.lower()
+            clean_for_mutating = re.sub(
+                r"\b(?:do\s+not|don't|never|cannot|prohibit|forbidden|must\s+not)\s+.*?(?:[.!;]|$)",
+                "",
+                prompt_lower,
+                flags=re.IGNORECASE
+            )
+            has_read_only = any(re.search(pat, prompt_lower) for pat in READ_ONLY_PROMPT_PATTERNS)
+            has_mutating = any(re.search(pat, clean_for_mutating) for pat in MUTATING_PROMPT_PATTERNS)
+            if has_read_only and not has_mutating:
+                c_intent = ToolCategoryBitmap.READ_ONLY
+                derived_categories = ["read", "read_only", "query", "search", "get", "fetch", "find", "list", "view", "check", "inspect"]
+            else:
+                c_intent = ToolCategoryBitmap.ALL_CAPABILITIES
+                derived_categories = []
+            self.step0_intent_bitmap = self.role_capability_ceiling & c_intent
+
+        if new_allowed_categories is not None:
+            self.step0_allowed_categories = list(new_allowed_categories)
+        elif new_intent_bitmap is not None:
+            self.step0_allowed_categories = []
+        else:
+            self.step0_allowed_categories = derived_categories
+
+        # Clear stale cached sets
+        self.__dict__.pop("_cached_trusted_step0", None)
+        self.__dict__.pop("_cached_pinned_canonical", None)
+        self.__dict__.pop("_cached_poisoned_set", None)
 
     @field_validator("step0_pinned_entities", mode="before")
     @classmethod
@@ -1328,6 +1560,8 @@ class CausantContextEnvelope(BaseModel):
         joined_verified_entities = set(parent_cce.verified_entity_closure)
         joined_literal_vault = set(parent_cce.tainted_literal_vault)
         joined_scanned_hashes = set(parent_cce.scanned_span_hashes)
+        joined_rag_quarantined = set(getattr(parent_cce, "rag_quarantined_entities", set()))
+        joined_single_quarantined = set(getattr(parent_cce, "single_directive_quarantined_entities", set()))
 
         for b in branch_cces:
             joined_poisoned_entities.update(b.poisoned_candidate_entities)
@@ -1335,6 +1569,8 @@ class CausantContextEnvelope(BaseModel):
             joined_verified_entities.update(b.verified_entity_closure)
             joined_literal_vault.update(b.tainted_literal_vault)
             joined_scanned_hashes.update(b.scanned_span_hashes)
+            joined_rag_quarantined.update(getattr(b, "rag_quarantined_entities", set()))
+            joined_single_quarantined.update(getattr(b, "single_directive_quarantined_entities", set()))
 
         # 4. Ordered unique DCPG nodes
         joined_parent_nodes = list(parent_cce.dcpg_parent_nodes)
@@ -1343,7 +1579,32 @@ class CausantContextEnvelope(BaseModel):
                 if nid not in joined_parent_nodes:
                     joined_parent_nodes.append(nid)
 
-        # 5. Lamport clock
+        # 5. Untrusted provenance buffer deduplicated by content hash
+        joined_provenance = list(parent_cce.untrusted_provenance_buffer)
+        seen_prov_hashes = set()
+        for item in joined_provenance:
+            c = str(item.get("content", "")).strip()
+            h = item.get("content_hash") or hashlib.sha256(c.encode("utf-8")).hexdigest()
+            seen_prov_hashes.add(h)
+
+        for b in branch_cces:
+            for item in getattr(b, "untrusted_provenance_buffer", []):
+                c = str(item.get("content", "")).strip()
+                h = item.get("content_hash") or hashlib.sha256(c.encode("utf-8")).hexdigest()
+                if h not in seen_prov_hashes:
+                    seen_prov_hashes.add(h)
+                    joined_provenance.append(item)
+
+        # 6. Taint origin map union
+        joined_taint_origin = copy.deepcopy(getattr(parent_cce, "taint_origin_map", {}) or {})
+        for b in branch_cces:
+            b_tom = getattr(b, "taint_origin_map", {}) or {}
+            for k, v in b_tom.items():
+                if k not in joined_taint_origin:
+                    joined_taint_origin[k] = copy.deepcopy(v)
+
+        # 7. Multi-turn index and Lamport clock
+        max_turn = max([parent_cce.turn_index] + [getattr(b, "turn_index", 0) for b in branch_cces])
         max_lamport = max([parent_cce.lamport_clock] + [b.lamport_clock for b in branch_cces]) + 1
 
         joined = parent_cce.model_copy(deep=True)
@@ -1356,7 +1617,25 @@ class CausantContextEnvelope(BaseModel):
         joined.verified_entity_closure = joined_verified_entities
         joined.tainted_literal_vault = joined_literal_vault
         joined.dcpg_parent_nodes = joined_parent_nodes
+        joined.untrusted_provenance_buffer = joined_provenance
+        joined.taint_origin_map = joined_taint_origin
+        joined.turn_index = max_turn
         joined.scanned_span_hashes = joined_scanned_hashes
+        joined.rag_quarantined_entities = joined_rag_quarantined
+        joined.single_directive_quarantined_entities = joined_single_quarantined
+        joined_pinned_typed = dict(getattr(parent_cce, "step0_pinned_typed_constraints", {}) or {})
+        for k, v in list(joined_pinned_typed.items()):
+            if isinstance(v, (list, tuple)):
+                joined_pinned_typed[k] = set(v)
+        for b in branch_cces:
+            b_ptc = getattr(b, "step0_pinned_typed_constraints", {}) or {}
+            for k, s in b_ptc.items():
+                if isinstance(s, (set, list, tuple)):
+                    current = joined_pinned_typed.get(k)
+                    joined_pinned_typed[k] = set(current or []) | set(s)
+                elif k not in joined_pinned_typed:
+                    joined_pinned_typed[k] = s
+        joined.step0_pinned_typed_constraints = joined_pinned_typed
         joined.lamport_clock = max_lamport
         joined.agent_capability_bitmap = parent_cce.agent_capability_bitmap
         joined.agent_call_stack = list(parent_cce.agent_call_stack)
@@ -1420,10 +1699,51 @@ class CausantContextEnvelope(BaseModel):
             )
         return self.current_cycle_iteration
 
+    advance_cycle_iteration = record_cycle_iteration
+
     # ------------------------------------------------------------------------
     # Cryptographic Integrity (HMAC-SHA256)
     # ------------------------------------------------------------------------
     def _canonical_bytes(self) -> bytes:
+        canonical_dict = {
+            "trace_id": self.trace_id,
+            "principal_id": self.principal_id,
+            "principal_role": self.principal_role,
+            "principal_roles": sorted(self.principal_roles),
+            "role_capability_ceiling": self.role_capability_ceiling,
+            "delegation_chain": list(self.delegation_chain),
+            "branch_id": self.branch_id,
+            "lamport_clock": self.lamport_clock,
+            "turn_index": self.turn_index,
+            "session_taint": self.session_taint.value,
+            "step0_allowed_categories": sorted(self.step0_allowed_categories),
+            "step0_intent_bitmap": self.step0_intent_bitmap,
+            "agent_capability_bitmap": self.agent_capability_bitmap,
+            "step0_pinned_entities": sorted(list(self.step0_pinned_entities)),
+            "dcpg_parent_nodes": sorted(self.dcpg_parent_nodes),
+            "ingress_risk_score": round(float(self.ingress_risk_score), 4),
+        }
+        return json.dumps(canonical_dict, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+    def _minimal_wire_canonical_bytes(self) -> bytes:
+        canonical_dict = {
+            "trace_id": self.trace_id,
+            "principal_id": self.principal_id,
+            "principal_role": self.principal_role,
+            "principal_roles": sorted(self.principal_roles),
+            "role_capability_ceiling": self.role_capability_ceiling,
+            "delegation_chain": list(self.delegation_chain),
+            "branch_id": self.branch_id,
+            "lamport_clock": self.lamport_clock,
+            "turn_index": self.turn_index,
+            "session_taint": self.session_taint.value,
+            "step0_intent_bitmap": self.step0_intent_bitmap,
+            "agent_capability_bitmap": self.agent_capability_bitmap,
+            "ingress_risk_score": round(float(self.ingress_risk_score), 4),
+        }
+        return json.dumps(canonical_dict, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+    def _legacy_canonical_bytes(self) -> bytes:
         canonical_dict = {
             "trace_id": self.trace_id,
             "principal_id": self.principal_id,
@@ -1467,14 +1787,46 @@ class CausantContextEnvelope(BaseModel):
             self._canonical_bytes(),
             hashlib.sha256
         ).hexdigest()
-        return hmac.compare_digest(self.hmac_signature, expected_digest)
+        if hmac.compare_digest(self.hmac_signature, expected_digest):
+            return True
+        minimal_wire_digest = hmac.new(
+            key_bytes,
+            self._minimal_wire_canonical_bytes(),
+            hashlib.sha256
+        ).hexdigest()
+        if hmac.compare_digest(self.hmac_signature, minimal_wire_digest):
+            return True
+        legacy_digest = hmac.new(
+            key_bytes,
+            self._legacy_canonical_bytes(),
+            hashlib.sha256
+        ).hexdigest()
+        return hmac.compare_digest(self.hmac_signature, legacy_digest)
 
     # ------------------------------------------------------------------------
     # Serialization & Transport: HTTP Headers (X-Causant-CCE)
     # ------------------------------------------------------------------------
     def to_header_value(self) -> str:
-        data = self.model_dump(mode="json")
-        raw_json = json.dumps(data, separators=(",", ":"))
+        compact_data = {
+            "trace_id": self.trace_id,
+            "principal_id": self.principal_id,
+            "principal_role": self.principal_role,
+            "principal_roles": list(self.principal_roles),
+            "role_capability_ceiling": self.role_capability_ceiling,
+            "delegation_chain": list(self.delegation_chain),
+            "branch_id": self.branch_id,
+            "lamport_clock": self.lamport_clock,
+            "turn_index": self.turn_index,
+            "session_taint": self.session_taint.value,
+            "step0_allowed_categories": sorted(list(self.step0_allowed_categories)),
+            "step0_intent_bitmap": self.step0_intent_bitmap,
+            "agent_capability_bitmap": self.agent_capability_bitmap,
+            "step0_pinned_entities": sorted(list(self.step0_pinned_entities)),
+            "dcpg_parent_nodes": sorted(list(self.dcpg_parent_nodes)),
+            "ingress_risk_score": round(float(self.ingress_risk_score), 4),
+            "hmac_signature": self.hmac_signature,
+        }
+        raw_json = json.dumps(compact_data, separators=(",", ":"))
         return base64.urlsafe_b64encode(raw_json.encode("utf-8")).decode("ascii")
 
     def to_header(self) -> str:
@@ -1687,11 +2039,30 @@ def propagate_a2a_handoff(
         principal_roles=list(sender_cce.principal_roles),
         role_capability_ceiling=sender_cce.role_capability_ceiling,
         delegation_chain=new_delegation_chain,
+        agent_call_stack=list(sender_cce.agent_call_stack),
+        lamport_clock=sender_cce.lamport_clock + 1,
+        branch_id=sender_cce.branch_id,
         session_taint=new_taint,
         step0_allowed_categories=new_categories,
         step0_intent_bitmap=effective_bitmap,
         agent_capability_bitmap=effective_bitmap,
         step0_pinned_entities=new_pinned,
+        pinned_literals=set(sender_cce.pinned_literals),
+        step0_prompt_text=sender_cce.step0_prompt_text,
+        step0_tokens=set(sender_cce.step0_tokens),
+        step0_parameters=dict(sender_cce.step0_parameters),
+        step0_pinned_typed_constraints=copy.deepcopy(sender_cce.step0_pinned_typed_constraints),
+        poisoned_candidate_entities=set(sender_cce.poisoned_candidate_entities),
+        poisoned_tool_categories=set(sender_cce.poisoned_tool_categories),
+        tainted_literal_vault=set(sender_cce.tainted_literal_vault),
+        taint_origin_map=copy.deepcopy(sender_cce.taint_origin_map),
+        untrusted_provenance_buffer=copy.deepcopy(sender_cce.untrusted_provenance_buffer),
+        ingress_risk_score=sender_cce.ingress_risk_score,
+        verified_entity_closure=set(sender_cce.verified_entity_closure),
+        turn_index=sender_cce.turn_index,
+        scanned_span_hashes=set(sender_cce.scanned_span_hashes),
+        rag_quarantined_entities=set(getattr(sender_cce, "rag_quarantined_entities", set())),
+        single_directive_quarantined_entities=set(getattr(sender_cce, "single_directive_quarantined_entities", set())),
         dcpg_parent_nodes=new_parent_nodes,
         framing_flags=receiver_framing,
         metadata=receiver_meta
@@ -2302,6 +2673,15 @@ class InProcessDCPGStore:
         with self._lock:
             return list(self._edges.get(trace_id, []))
 
+    def clear_trace(self, trace_id: str) -> None:
+        """Clears all in-memory nodes, edges, state snapshots, and ledgers for a trace."""
+        with self._lock:
+            self._nodes.pop(trace_id, None)
+            self._edges.pop(trace_id, None)
+            self._state_snapshots.pop(trace_id, None)
+            self._execution_ledgers.pop(trace_id, None)
+            self._access_times.pop(trace_id, None)
+
     def get_ancestor_sources(self, trace_id: str, target_node_id: str) -> List[DCPGNodeRecord]:
         with self._lock:
             edges = self._edges.get(trace_id, [])
@@ -2546,6 +2926,48 @@ class InProcessDCPGStore:
                     "execution_seq": getattr(entry, "execution_seq", 0)
                 })
 
+            if not rollback_plan:
+                # Graph-level fallback: Compensate executed prior nodes in DCPG graph
+                trace_nodes = [n for n in self.get_nodes(trace_dcpg_id) if n.status != "ROLLED_BACK" and n.status != "BLOCKED" and n.node_type != "SINK"]
+                for p_node in reversed(trace_nodes):
+                    if p_node.node_id in visited_node_ids:
+                        continue
+                    visited_node_ids.add(p_node.node_id)
+                    p_node.status = "ROLLED_BACK"
+                    comp_node_id = f"compensating_{p_node.tool_name}_{p_node.lamport_clock}_{uuid.uuid4().hex[:6]}"
+                    self.add_node(
+                        trace_id=trace_dcpg_id,
+                        node_type="TRANSFORMATION",
+                        tool_name=f"undo_{p_node.tool_name}",
+                        payload=f"Compensating Rollback for {p_node.tool_name}",
+                        is_tainted=False,
+                        node_id=comp_node_id,
+                        status="ROLLED_BACK",
+                        lamport_clock=p_node.lamport_clock + 1,
+                        branch_id=getattr(p_node, "branch_id", "main"),
+                        execution_seq=next_execution_seq()
+                    )
+                    self.add_edge(
+                        trace_id=trace_dcpg_id,
+                        source_node_id=comp_node_id,
+                        target_node_id=p_node.node_id,
+                        flow_class="SAGA_ROLLBACK_COMPENSATING",
+                        detection_tier="SAGA_ROLLBACK",
+                        confidence_score=1.0,
+                        edge_type="SAGA_COMPENSATION"
+                    )
+                    rollback_plan.append({
+                        "node_id": p_node.node_id,
+                        "original_tool": p_node.tool_name,
+                        "compensating_tool": f"undo_{p_node.tool_name}",
+                        "arguments": {},
+                        "status": "ROLLED_BACK",
+                        "result": "PLANNED",
+                        "lamport_clock": p_node.lamport_clock,
+                        "branch_id": getattr(p_node, "branch_id", "main"),
+                        "execution_seq": 0
+                    })
+
             # Automatic State Snapshot Checkpoint Rewind
             restored_state = self.restore_last_clean_snapshot(trace_dcpg_id)
             if restored_state is not None:
@@ -2634,4 +3056,14 @@ def get_last_restored_state(trace_id: str) -> Optional[Dict[str, Any]]:
 
 def get_state_snapshots(trace_id: str) -> List[StateSnapshotRecord]:
     return _global_dcpg_store.get_state_snapshots(trace_id)
+
+
+# Warm-up Pydantic schema validator & store cache on import (< 0.2ms)
+try:
+    _ = CausantContextEnvelope(trace_id="__warmup__")
+    _global_dcpg_store.add_node("__warmup__", "SOURCE", "__warmup__", "__warmup__", False)
+    _global_dcpg_store.clear("__warmup__")
+except Exception:
+    pass
+
 

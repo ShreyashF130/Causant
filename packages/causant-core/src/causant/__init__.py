@@ -17,6 +17,7 @@ from causant.neurotaint.normalizer import (
     canonicalize_tokens,
     words_to_number,
     normalize_amount_literal,
+    inspect_text_for_threat,
 )
 from causant.security.jev_gate import (
     JevDecisionGate,
@@ -96,12 +97,34 @@ from causant.neurotaint.model_provider import (
 )
 
 from causant.integrations.rag_shield import SecureVectorStore
+from causant.integrations import (
+    inject_opentelemetry_attributes,
+    emit_structured_json_log,
+    build_slack_block_kit_payload,
+    send_slack_alert_non_blocking,
+    send_generic_webhook_non_blocking,
+    dispatch_enterprise_integrations,
+)
+from causant.warmup import warmup
+from causant.privacy import (
+    encrypt_telemetry_value,
+    decrypt_telemetry_value,
+    redact_string_pii,
+    redact_telemetry_payload,
+    process_telemetry_for_export,
+)
 from causant.state import dcpg_store as _dcpg_module
 
 dcpg_store = get_dcpg_store()
 
 __all__ = [
     "__version__",
+    "warmup",
+    "encrypt_telemetry_value",
+    "decrypt_telemetry_value",
+    "redact_string_pii",
+    "redact_telemetry_payload",
+    "process_telemetry_for_export",
     "SecureVectorStore",
     "dcpg_store",
     "CausantContextEnvelope",
@@ -176,4 +199,5 @@ __all__ = [
     "OpenAICompatibleJudgeProvider",
     "Zone1ScanResult",
     "Zone4JudgeResult",
+    "inspect_text_for_threat",
 ]

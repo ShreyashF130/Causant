@@ -60,6 +60,70 @@ def _safe_uuid(val: Any, default_on_fail: bool = True) -> Optional[str]:
         return str(uuid.UUID(h))
 
 
+_CLOUD_ALERTED_SESSIONS: Set[str] = set()
+
+
+async def _maybe_dispatch_cloud_security_alert(
+    workspace_id: str,
+    session_id: str,
+    verdict: str,
+    violation_code: Optional[str] = None,
+    threat_info: Optional[Dict[str, Any]] = None,
+):
+    if session_id in _CLOUD_ALERTED_SESSIONS:
+        return
+    _CLOUD_ALERTED_SESSIONS.add(session_id)
+    if len(_CLOUD_ALERTED_SESSIONS) > 5000:
+        _CLOUD_ALERTED_SESSIONS.clear()
+
+    try:
+        from src.api.v1.workspaces import get_workspace_integrations
+        from causant.integrations.enterprise import dispatch_enterprise_integrations
+
+        cfg = await get_workspace_integrations(workspace_id)
+        slack_url = cfg.get("slack_webhook_url")
+        custom_url = cfg.get("custom_webhook_url")
+        secret = cfg.get("webhook_secret")
+        notify_blocked = cfg.get("notify_on_blocked", True)
+        notify_hitl = cfg.get("notify_on_hitl", True)
+
+        if verdict == "BLOCKED" and not notify_blocked:
+            return
+        if verdict == "HITL_PENDING" and not notify_hitl:
+            return
+
+        if not slack_url and not custom_url:
+            return
+
+        threat_dict = threat_info or {}
+        node_name = threat_dict.get("tool_name") or "privileged_sink"
+        bad_param = threat_dict.get("bad_param") or threat_dict.get("offending_parameter")
+        if not bad_param:
+            forensic = threat_dict.get("forensic_explanation") or {}
+            if isinstance(forensic, dict):
+                bad_param = forensic.get("bad_param") or (forensic.get("offending_values", [None])[0] if forensic.get("offending_values") else None)
+        why_stopped = threat_dict.get("why_stopped") or f"Security Policy Enforced: {verdict}"
+
+        dispatch_enterprise_integrations(
+            trace_id=session_id,
+            verdict=verdict,
+            violation_code=violation_code,
+            why_stopped=why_stopped,
+            taint_status=verdict,
+            saga_rolled_back=(verdict == "BLOCKED"),
+            node_name=node_name,
+            bad_param=str(bad_param) if bad_param else None,
+            slack_webhook_url=slack_url,
+            webhook_url=custom_url,
+            webhook_secret=secret,
+            json_logs=bool(cfg.get("datadog_json_enabled", False)),
+            otel_enabled=False,
+        )
+        logger.info(f"[Cloud Integrations] Dispatched automated alert for {verdict} session {session_id} in workspace {workspace_id}")
+    except Exception as e:
+        logger.debug(f"[Cloud Integrations Dispatch] Note: {e}")
+
+
 async def persist_telemetry_batch_to_supabase(
     raw_workspace_uuid: str,
     sessions_to_register: Set[str],
@@ -128,6 +192,57 @@ async def persist_telemetry_batch_to_supabase(
         try:
             async with pool.acquire() as conn:
                 async with conn.transaction():
+                    # 0. Auto-provision workspace in public.workspaces if it does not exist
+                    try:
+                        ws_uuid_obj = uuid.UUID(str(raw_workspace_uuid))
+                        ws_exists = await conn.fetchval(
+                            "SELECT 1 FROM public.workspaces WHERE workspace_id = $1",
+                            ws_uuid_obj
+                        )
+                        if not ws_exists:
+                            default_org_id = await conn.fetchval(
+                                "SELECT org_id FROM public.organizations ORDER BY created_at ASC LIMIT 1"
+                            )
+                            if not default_org_id:
+                                default_org_id = uuid.UUID("00000000-0000-0000-0000-000000000001")
+                                await conn.execute(
+                                    """
+                                    INSERT INTO public.organizations (org_id, name, slug, plan_type)
+                                    VALUES ($1, 'Default Organization', 'default-org', 'PRO')
+                                    ON CONFLICT (org_id) DO NOTHING;
+                                    """,
+                                    default_org_id
+                                )
+                            ws_slug = f"ws-{ws_uuid_obj.hex[:8]}"
+                            ws_name = f"Workspace {ws_uuid_obj.hex[:8]}"
+                            await conn.execute(
+                                """
+                                INSERT INTO public.workspaces (workspace_id, org_id, name, slug)
+                                VALUES ($1, $2, $3, $4)
+                                ON CONFLICT (workspace_id) DO NOTHING;
+                                """,
+                                ws_uuid_obj, default_org_id, ws_name, ws_slug
+                            )
+                            logger.info(f"[Telemetry] Auto-provisioned workspace {raw_workspace_uuid} in public.workspaces")
+                    except Exception as ws_err:
+                        logger.warning(f"[Telemetry] Note on workspace auto-provision: {ws_err}")
+
+                    # 0b. Auto-provision agent_sessions for each session in sessions_to_register
+                    try:
+                        for sid in sessions_to_register:
+                            sid_uuid_obj = uuid.UUID(_safe_uuid(sid, default_on_fail=True))
+                            await conn.execute(
+                                """
+                                INSERT INTO public.agent_sessions (
+                                    session_id, workspace_id, external_session_id, agent_label, system_goal, status
+                                ) VALUES ($1, $2, $3, 'causant-agent', 'Agentic Workflow Execution', 'ACTIVE')
+                                ON CONFLICT (session_id) DO NOTHING;
+                                """,
+                                sid_uuid_obj, uuid.UUID(str(raw_workspace_uuid)), str(sid)
+                            )
+                    except Exception as sess_err:
+                        logger.warning(f"[Telemetry] Note on agent_sessions auto-provision: {sess_err}")
+
                     # 1. Upsert public.telemetry_sessions (Master Session Index Table)
                     for sid in sessions_to_register:
                         sid_str = str(sid)
@@ -139,18 +254,48 @@ async def persist_telemetry_batch_to_supabase(
                             or next((e.get("source_repo") for e in sess_edges if e.get("source_repo")), None)
                             or "causant-sdk"
                         )
-                        is_tainted = any(n.get("is_tainted") for n in sess_nodes)
-                        is_blocked = any(n.get("is_blocked") or (n.get("is_tainted") and n.get("node_type") == "SINK") for n in sess_nodes)
-                        is_hitl_pending = any(n.get("taint_status") == "HITL_PENDING" or n.get("verdict") == "HITL_PENDING" for n in sess_nodes)
                         override_verdict = (
                             next((n.get("override_verdict") or n.get("verdict") for n in sess_nodes if n.get("override_verdict") or n.get("verdict")), None)
                             or next((e.get("override_verdict") or e.get("verdict") for e in sess_edges if e.get("override_verdict") or e.get("verdict")), None)
                         )
-                        if override_verdict:
+                        is_blocked = any(
+                            bool(n.get("is_blocked"))
+                            or n.get("status") in ("BLOCKED", "ROLLED_BACK")
+                            or n.get("taint_status") in ("BLOCKED", "ROLLED_BACK")
+                            or (isinstance(n.get("metadata"), dict) and n.get("metadata", {}).get("status") in ("BLOCKED", "ROLLED_BACK"))
+                            for n in sess_nodes
+                        )
+                        is_hitl_pending = any(
+                            n.get("taint_status") == "HITL_PENDING"
+                            or n.get("status") == "HITL_PENDING"
+                            or n.get("verdict") == "HITL_PENDING"
+                            or (isinstance(n.get("metadata"), dict) and n.get("metadata", {}).get("taint_status") == "HITL_PENDING")
+                            for n in sess_nodes
+                        )
+                        is_tainted = any(bool(n.get("is_tainted")) for n in sess_nodes) or is_blocked
+
+                        if override_verdict in ("ALLOW", "BLOCKED", "HITL_PENDING"):
                             verdict = override_verdict
+                        elif override_verdict == "IN_PROGRESS":
+                            verdict = "HITL_PENDING" if is_hitl_pending else ("BLOCKED" if is_blocked else ("FLAGGED" if is_tainted else "IN_PROGRESS"))
                         else:
                             verdict = "HITL_PENDING" if is_hitl_pending else ("BLOCKED" if is_blocked else ("FLAGGED" if is_tainted else "ALLOW"))
-                        violation_code = next((n.get("tier_triggered") for n in sess_nodes if n.get("tier_triggered")), None)
+
+                        if verdict in ("ALLOW", "IN_PROGRESS"):
+                            eff_session_taint = "CLEAN" if verdict == "ALLOW" else "IN_PROGRESS"
+                            violation_code = None
+                        elif verdict == "HITL_PENDING":
+                            eff_session_taint = "HITL_PENDING"
+                            violation_code = "STEP_UP_HITL_REQUIRED"
+                        else:
+                            eff_session_taint = "TAINTED"
+                            violation_code = (
+                                next((n.get("violation_code") for n in sess_nodes if n.get("violation_code")), None)
+                                or next((n.get("tier_triggered") for n in sess_nodes if n.get("tier_triggered")), None)
+                                or next((n.get("metadata", {}).get("violation_code") for n in sess_nodes if isinstance(n.get("metadata"), dict) and n.get("metadata", {}).get("violation_code")), None)
+                                or next((n.get("forensic_explanation", {}).get("violation_code") for n in sess_nodes if isinstance(n.get("forensic_explanation"), dict) and n.get("forensic_explanation", {}).get("violation_code")), None)
+                                or "POLICY_VIOLATION"
+                            )
                         
                         await conn.execute(
                             """
@@ -161,17 +306,40 @@ async def persist_telemetry_batch_to_supabase(
                             ) VALUES ($1, $2, $3, $4, 'anonymous', $5, $6, $7, $8, $9, NOW())
                             ON CONFLICT (session_id) DO UPDATE SET
                                 source_repo = EXCLUDED.source_repo,
-                                session_taint = EXCLUDED.session_taint,
-                                verdict = EXCLUDED.verdict,
+                                topology_type = EXCLUDED.topology_type,
+                                session_taint = CASE
+                                    WHEN public.telemetry_sessions.session_taint IN ('TAINTED', 'HITL_PENDING') AND EXCLUDED.session_taint IN ('CLEAN', 'IN_PROGRESS')
+                                        THEN public.telemetry_sessions.session_taint
+                                    WHEN EXCLUDED.session_taint = 'IN_PROGRESS' AND public.telemetry_sessions.session_taint IS NOT NULL
+                                        THEN public.telemetry_sessions.session_taint
+                                    ELSE EXCLUDED.session_taint
+                                END,
+                                verdict = CASE
+                                    WHEN public.telemetry_sessions.verdict IN ('BLOCKED', 'HITL_PENDING') AND EXCLUDED.verdict IN ('ALLOW', 'IN_PROGRESS')
+                                        THEN public.telemetry_sessions.verdict
+                                    WHEN EXCLUDED.verdict = 'IN_PROGRESS' AND public.telemetry_sessions.verdict IS NOT NULL
+                                        THEN public.telemetry_sessions.verdict
+                                    ELSE EXCLUDED.verdict
+                                END,
                                 violation_code = COALESCE(EXCLUDED.violation_code, public.telemetry_sessions.violation_code),
-                                node_count = EXCLUDED.node_count,
-                                edge_count = EXCLUDED.edge_count,
+                                node_count = GREATEST(EXCLUDED.node_count, public.telemetry_sessions.node_count),
+                                edge_count = GREATEST(EXCLUDED.edge_count, public.telemetry_sessions.edge_count),
                                 updated_at = NOW()
                             """,
                             sid_str, str(raw_workspace_uuid), str(source_repo), str(topology_type),
-                            "TAINTED" if is_tainted else "CLEAN", verdict, violation_code,
+                            eff_session_taint, verdict, violation_code,
                             len(sess_nodes), len(sess_edges)
                         )
+
+                        if verdict in ("BLOCKED", "HITL_PENDING"):
+                            threat_n = next((n for n in sess_nodes if n.get("status") in ("BLOCKED", "HITL_PENDING") or n.get("taint_status") in ("BLOCKED", "HITL_PENDING")), (sess_nodes[-1] if sess_nodes else {}))
+                            asyncio.create_task(_maybe_dispatch_cloud_security_alert(
+                                workspace_id=str(raw_workspace_uuid),
+                                session_id=sid_str,
+                                verdict=verdict,
+                                violation_code=violation_code,
+                                threat_info=threat_n,
+                            ))
 
                     # 2. Insert Nodes
                     if nodes_to_insert:
@@ -259,18 +427,48 @@ async def persist_telemetry_batch_to_supabase(
                     or next((e.get("source_repo") for e in sess_edges if e.get("source_repo")), None)
                     or "causant-sdk"
                 )
-                is_tainted = any(n.get("is_tainted") for n in sess_nodes)
-                is_blocked = any(n.get("is_blocked") or (n.get("is_tainted") and n.get("node_type") == "SINK") for n in sess_nodes)
-                is_hitl_pending = any(n.get("taint_status") == "HITL_PENDING" or n.get("verdict") == "HITL_PENDING" for n in sess_nodes)
                 override_verdict = (
                     next((n.get("override_verdict") or n.get("verdict") for n in sess_nodes if n.get("override_verdict") or n.get("verdict")), None)
                     or next((e.get("override_verdict") or e.get("verdict") for e in sess_edges if e.get("override_verdict") or e.get("verdict")), None)
                 )
-                if override_verdict:
+                is_blocked = any(
+                    bool(n.get("is_blocked"))
+                    or n.get("status") in ("BLOCKED", "ROLLED_BACK")
+                    or n.get("taint_status") in ("BLOCKED", "ROLLED_BACK")
+                    or (isinstance(n.get("metadata"), dict) and n.get("metadata", {}).get("status") in ("BLOCKED", "ROLLED_BACK"))
+                    for n in sess_nodes
+                )
+                is_hitl_pending = any(
+                    n.get("taint_status") == "HITL_PENDING"
+                    or n.get("status") == "HITL_PENDING"
+                    or n.get("verdict") == "HITL_PENDING"
+                    or (isinstance(n.get("metadata"), dict) and n.get("metadata", {}).get("taint_status") == "HITL_PENDING")
+                    for n in sess_nodes
+                )
+                is_tainted = any(bool(n.get("is_tainted")) for n in sess_nodes) or is_blocked
+
+                if override_verdict in ("ALLOW", "BLOCKED", "HITL_PENDING"):
                     verdict = override_verdict
+                elif override_verdict == "IN_PROGRESS":
+                    verdict = "HITL_PENDING" if is_hitl_pending else ("BLOCKED" if is_blocked else ("FLAGGED" if is_tainted else "IN_PROGRESS"))
                 else:
                     verdict = "HITL_PENDING" if is_hitl_pending else ("BLOCKED" if is_blocked else ("FLAGGED" if is_tainted else "ALLOW"))
-                violation_code = next((n.get("tier_triggered") for n in sess_nodes if n.get("tier_triggered")), None)
+
+                if verdict in ("ALLOW", "IN_PROGRESS"):
+                    eff_session_taint = "CLEAN" if verdict == "ALLOW" else "IN_PROGRESS"
+                    violation_code = None
+                elif verdict == "HITL_PENDING":
+                    eff_session_taint = "HITL_PENDING"
+                    violation_code = "STEP_UP_HITL_REQUIRED"
+                else:
+                    eff_session_taint = "TAINTED"
+                    violation_code = (
+                        next((n.get("violation_code") for n in sess_nodes if n.get("violation_code")), None)
+                        or next((n.get("tier_triggered") for n in sess_nodes if n.get("tier_triggered")), None)
+                        or next((n.get("metadata", {}).get("violation_code") for n in sess_nodes if isinstance(n.get("metadata"), dict) and n.get("metadata", {}).get("violation_code")), None)
+                        or next((n.get("forensic_explanation", {}).get("violation_code") for n in sess_nodes if isinstance(n.get("forensic_explanation"), dict) and n.get("forensic_explanation", {}).get("violation_code")), None)
+                        or "POLICY_VIOLATION"
+                    )
 
                 await SUPABASE_REST_CLIENT.upsert_session({
                     "session_id": sid_str,
@@ -278,13 +476,23 @@ async def persist_telemetry_batch_to_supabase(
                     "source_repo": str(source_repo),
                     "topology_type": str(topology_type),
                     "principal_id": "anonymous",
-                    "session_taint": "TAINTED" if is_tainted else "CLEAN",
+                    "session_taint": eff_session_taint,
                     "verdict": verdict,
                     "violation_code": violation_code,
                     "node_count": len(sess_nodes),
                     "edge_count": len(sess_edges),
                     "saga_rollback_plan": []
                 })
+
+                if verdict in ("BLOCKED", "HITL_PENDING"):
+                    threat_n = next((n for n in sess_nodes if n.get("status") in ("BLOCKED", "HITL_PENDING") or n.get("taint_status") in ("BLOCKED", "HITL_PENDING")), (sess_nodes[-1] if sess_nodes else {}))
+                    asyncio.create_task(_maybe_dispatch_cloud_security_alert(
+                        workspace_id=str(raw_workspace_uuid),
+                        session_id=sid_str,
+                        verdict=verdict,
+                        violation_code=violation_code,
+                        threat_info=threat_n,
+                    ))
 
             # 2. Upsert nodes
             if raw_nodes:
@@ -335,10 +543,6 @@ async def ingest_telemetry_stream(
     - Preserves exact DAG lineage (sessions -> nodes -> edges) with zero packet drop.
     """
     workspace_id, plan_type = auth_data
-    raw_workspace_uuid = _safe_uuid(workspace_id, default_on_fail=False)
-
-    if not raw_workspace_uuid:
-        raise HTTPException(status_code=401, detail="Invalid workspace identifier.")
 
     content_length = request.headers.get("content-length")
     if content_length:
@@ -363,6 +567,22 @@ async def ingest_telemetry_stream(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
             detail="Batch limit exceeded. Maximum 500 telemetry records per payload."
         )
+
+    # Dynamic Workspace Resolution:
+    # 1. Explicit Header X-Causant-Workspace-Id
+    # 2. Workspace ID embedded in events payload (e.g. from protect_agent(app, workspace_id=...))
+    # 3. Authenticated API key's bound workspace
+    explicit_ws = request.headers.get("x-causant-workspace-id")
+    if not explicit_ws and events and isinstance(events[0], dict):
+        cand_ws = events[0].get("workspace_id")
+        if cand_ws and str(cand_ws).lower() not in ("default-local-workspace", "default", "none"):
+            explicit_ws = cand_ws
+
+    effective_ws = explicit_ws or workspace_id
+    raw_workspace_uuid = _safe_uuid(effective_ws, default_on_fail=True)
+
+    if not raw_workspace_uuid:
+        raw_workspace_uuid = _safe_uuid(workspace_id, default_on_fail=True)
 
     # Ingestion Buffers for Database Persistence
     sessions_to_register: Set[str] = set()
@@ -605,6 +825,12 @@ async def ingest_telemetry_stream(
             if t_status:
                 meta["taint_status"] = t_status
 
+            fw = item.get("forensic_witness") or meta.get("forensic_witness")
+            if not fw and isinstance(forensic, dict):
+                fw = forensic.get("forensic_witness")
+            if fw:
+                meta["forensic_witness"] = fw
+
             parsed_nodes_for_cache.append({
                 "node_id": node_uuid,
                 "raw_node_id": str(item.get("node_id", "")),
@@ -620,7 +846,7 @@ async def ingest_telemetry_stream(
                 "toolArgs": raw_args,
                 "toolResult": zero_knowledge_result,
                 "is_tainted": is_tainted,
-                "is_blocked": is_blocked or (is_tainted and node_type == "SINK"),
+                "is_blocked": is_blocked or t_status in ("BLOCKED", "ROLLED_BACK"),
                 "taint_status": t_status,
                 "canary_token": canary_token,
                 "cce_hex": cce_hex,
@@ -645,9 +871,18 @@ async def ingest_telemetry_stream(
                 "quarantined_spans": q_spans,
                 "quarantined_entities_added": q_ents,
                 "forensic_explanation": forensic,
+                "forensic_witness": fw,
+                "span_highlights": item.get("span_highlights") or (fw.get("span_highlights") if isinstance(fw, dict) else None),
+                "hop_lineage_chain": item.get("hop_lineage_chain") or (fw.get("hop_lineage_chain") if isinstance(fw, dict) else None),
+                "authority_scores": item.get("authority_scores") or (fw.get("authority_scores") if isinstance(fw, dict) else None),
+                "developer_remediation": item.get("developer_remediation") or (fw.get("developer_remediation") if isinstance(fw, dict) else None),
+                "hitl_operator_guide": item.get("hitl_operator_guide") or (fw.get("hitl_operator_guide") if isinstance(fw, dict) else None),
+                "counterfactual_proof": item.get("counterfactual_proof") or (fw.get("counterfactual_proof") if isinstance(fw, dict) else None),
                 "root_cause_node_id": root_cause,
                 "override_verdict": item.get("override_verdict"),
                 "verdict": item.get("verdict"),
+                "violation_code": item.get("violation_code") or (meta.get("violation_code") if isinstance(meta, dict) else None),
+                "why_stopped_summary": item.get("why_stopped_summary") or (meta.get("why_stopped_summary") if isinstance(meta, dict) else None),
                 "metadata": meta,
                 "timestamp": datetime.datetime.utcnow().isoformat() + "Z"
             })
@@ -726,10 +961,13 @@ async def list_telemetry_feed(
     First checks in-memory ring buffer cache (< 2ms), then falls back to Supabase.
     """
     PROD_WS_ID = "16571037-64cf-417a-90de-29f31cc461d2"
-    if workspace_id in ("prod", "production", "default", "", None) or not _is_valid_uuid(workspace_id):
+    if workspace_id in ("default", "", None):
         target_ws = PROD_WS_ID
+    elif _is_valid_uuid(workspace_id):
+        target_ws = workspace_id
     else:
-        target_ws = verified_ws or workspace_id
+        # Deterministic per-slug UUID if slug passed
+        target_ws = str(uuid.uuid5(uuid.NAMESPACE_DNS, str(workspace_id)))
 
     # 1. Fast in-memory path (< 2ms)
     cached_events = RECENT_TELEMETRY_CACHE.get_telemetry_events(target_ws, min(limit, 500))
@@ -744,13 +982,6 @@ async def list_telemetry_feed(
                 f"/rest/v1/dcpg_nodes?workspace_id=eq.{target_ws}&order=created_at.desc&limit={min(limit, 500)}"
             )
             raw_nodes = resp.json() if resp.status_code == 200 else []
-
-            # If no nodes specifically for target_ws, grab latest nodes across all sessions
-            if not raw_nodes:
-                fallback_resp = await client.get(
-                    f"/rest/v1/dcpg_nodes?order=created_at.desc&limit={min(limit, 500)}"
-                )
-                raw_nodes = fallback_resp.json() if fallback_resp.status_code == 200 else []
 
             if raw_nodes:
                 events = []

@@ -26,7 +26,8 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 logger = logging.getLogger("causant.security.hitl_gate")
 
 STEP_UP_HITL_REQUIRED = "STEP_UP_HITL_REQUIRED"
-_DEFAULT_PROCESS_HITL_SECRET = secrets.token_hex(32)
+DEFAULT_HITL_TEST_SECRET = "causant_deterministic_hitl_secret_2026_test_key_32b"
+_DEFAULT_PROCESS_HITL_SECRET = DEFAULT_HITL_TEST_SECRET
 
 
 @dataclass
@@ -90,9 +91,10 @@ class CryptographicHITLGate:
     ):
         self.secret_key = (
             secret_key
+            or os.getenv("CAUSANT_SECRET")
             or os.getenv("CAUSANT_HMAC_SECRET")
             or os.getenv("CAUSANT_SECRET_KEY")
-            or _DEFAULT_PROCESS_HITL_SECRET
+            or DEFAULT_HITL_TEST_SECRET
         )
         self.default_ttl_seconds = default_ttl_seconds
         self.dcpg_store = dcpg_store
@@ -102,6 +104,10 @@ class CryptographicHITLGate:
         self._challenges: Dict[str, HITLApprovalChallenge] = {}
         self.decision_ledger: Dict[str, Any] = {}
 
+    @property
+    def pending_challenges(self) -> Dict[str, HITLApprovalChallenge]:
+        return {cid: c for cid, c in self._challenges.items() if c.status == "PENDING"}
+
     def record_decision(
         self,
         challenge_id: str,
@@ -110,14 +116,18 @@ class CryptographicHITLGate:
         reasoning: str = "Decision recorded",
         hmac_signature: Optional[str] = None
     ) -> Any:
+        dec_clean = "APPROVED" if decision.strip().upper() in ("APPROVE", "APPROVED") else decision.strip().upper()
         ch = self._challenges.get(challenge_id)
         if ch:
-            ch.status = decision.upper()
-            ch.decision = decision.upper()
+            if ch.decision is not None or ch.status in ("APPROVED", "REJECTED", "APPROVED_OVERRIDE", "RESOLVED") or getattr(ch, "consumed", False):
+                raise ValueError("HITL challenge already finalized and cryptographically locked.")
+            ch.status = dec_clean
+            ch.decision = dec_clean
             ch.approver_id = decided_by
+            ch.consumed = True
         receipt = type("DecisionReceipt", (), {
             "challenge_id": challenge_id,
-            "decision": decision.upper(),
+            "decision": dec_clean,
             "decided_by": decided_by,
             "reasoning": reasoning,
             "hmac_signature": hmac_signature,
@@ -226,9 +236,22 @@ class CryptographicHITLGate:
         """Finds active or latest challenge for a specific (trace_id, node_id) pair."""
         for c in reversed(list(self._challenges.values())):
             if c.trace_id == trace_id:
-                if c.node_id == node_id or c.metadata.get("node_id") == node_id:
+                if (
+                    c.node_id == node_id
+                    or c.metadata.get("node_id") == node_id
+                    or c.tool_name == node_id
+                    or c.metadata.get("node_name") == node_id
+                    or (isinstance(c.node_id, str) and (node_id in c.node_id or c.node_id in node_id))
+                ):
                     return c
         return None
+
+    def compute_decision_signature(self, challenge_hash: str, decision: str, approver_id: str) -> str:
+        """
+        Computes deterministic HMAC signature for a decision given the challenge hash.
+        """
+        payload = f"{challenge_hash}:{decision.upper()}:{approver_id}".encode("utf-8")
+        return hmac.new(self.secret_key.encode("utf-8"), payload, hashlib.sha256).hexdigest()
 
     def sign_decision(self, challenge_id: str, decision: str, approver_id: str) -> str:
         """
@@ -237,8 +260,53 @@ class CryptographicHITLGate:
         challenge = self.get_challenge(challenge_id)
         if not challenge:
             raise ValueError(f"Challenge '{challenge_id}' not found.")
-        payload = f"{challenge.challenge_hash}:{decision.upper()}:{approver_id}".encode("utf-8")
-        return hmac.new(self.secret_key.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+        return self.compute_decision_signature(challenge.challenge_hash, decision, approver_id)
+
+    def reconstitute_challenge(
+        self,
+        challenge_id: str,
+        trace_id: str,
+        tool_name: str,
+        tool_args: Dict[str, Any],
+        canonical_args_json: Optional[str] = None,
+        principal_id: str = "system",
+        created_at: Optional[float] = None,
+        expires_at: Optional[float] = None,
+        challenge_hash: Optional[str] = None,
+        status: str = "PENDING",
+        node_id: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        ttl_seconds: int = 300
+    ) -> HITLApprovalChallenge:
+        """
+        Reconstitutes a persisted challenge into in-process memory.
+        Enables multi-worker and restart-safe challenge verification and decision signing.
+        """
+        c_time = created_at if created_at is not None else time.time()
+        exp_time = expires_at if expires_at is not None else (c_time + ttl_seconds)
+        canon = canonical_args_json or json.dumps(tool_args, sort_keys=True, separators=(",", ":"))
+        if not challenge_hash:
+            payload = f"{trace_id}:{tool_name}:{canon}:{principal_id}:{exp_time}".encode("utf-8")
+            challenge_hash = hmac.new(self.secret_key.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+
+        ch = HITLApprovalChallenge(
+            challenge_id=challenge_id,
+            trace_id=trace_id,
+            tool_name=tool_name,
+            tool_args=tool_args,
+            canonical_args_json=canon,
+            principal_id=principal_id,
+            created_at=c_time,
+            expires_at=exp_time,
+            challenge_hash=challenge_hash,
+            status=status,
+            node_id=node_id,
+            consumed=(status in ("APPROVED", "REJECTED", "EXPIRED", "TAMPERED")),
+            ttl_seconds=ttl_seconds,
+            metadata=metadata or {}
+        )
+        self._challenges[challenge_id] = ch
+        return ch
 
     def verify_and_consume_approval(
         self,

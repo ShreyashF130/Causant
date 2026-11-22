@@ -5,7 +5,8 @@ Summary: Universal Security & Execution Integrity Engine for Multi-Agent Systems
 Author-email: Causant AI Security Team <security@causant.com>
 License: Apache-2.0
 Project-URL: Homepage, https://causant.com
-Project-URL: Documentation, https://docs.causant.com
+Project-URL: Documentation, https://causant.com/docs
+Project-URL: Architecture Hub, https://causant.com/docs
 Project-URL: Repository, https://github.com/causant/causant
 Project-URL: Issues, https://github.com/causant/causant/issues
 Keywords: ai-security,agents,langgraph,openai-agents,google-adk,crewai,autogen,mcp,prompt-injection,ifc
@@ -29,6 +30,7 @@ Requires-Dist: pydantic>=2.0.0
 Requires-Dist: numpy>=1.24.0
 Requires-Dist: requests>=2.28.0
 Requires-Dist: onnxruntime>=1.16.0
+Requires-Dist: cryptography>=41.0.0
 Provides-Extra: langgraph
 Requires-Dist: langgraph>=0.2.0; extra == "langgraph"
 Provides-Extra: sidecar
@@ -201,3 +203,4 @@ If these environment variables are absent, Causant runs in completely standalone
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE) for details.
+

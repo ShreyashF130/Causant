@@ -309,7 +309,7 @@ from src.services.neurotaint_auditor import NeuroTaintAuditor
 from src.api.v1 import (
     api_keys, policy, models, telemetry, 
     billing, dashboard, organization, analytics, 
-    forensics, vault_gateway, integrations, mcp_gateway, rag, mcp_proxy,team
+    forensics, vault_gateway, integrations, mcp_gateway, rag, mcp_proxy, team, workspaces
 )
 
 logging.basicConfig(
@@ -499,9 +499,14 @@ elif DEPLOYMENT_MODE == "CONTROL_PLANE":
     app.include_router(team.router, prefix=settings.API_V1_STR)
     app.include_router(api_keys.router, prefix=settings.API_V1_STR)
     app.include_router(api_keys.router, prefix="/api/v1")
+    app.include_router(workspaces.router, prefix=settings.API_V1_STR)
+    app.include_router(workspaces.router, prefix="/api/v1")
     app.include_router(integrations.router, prefix=settings.API_V1_STR)
+    app.include_router(integrations.router, prefix="/api/v1")
 else:
     # HYBRID_DEV: Mount all routers
+    app.include_router(workspaces.router, prefix=settings.API_V1_STR)
+    app.include_router(workspaces.router, prefix="/api/v1")
     app.include_router(api_keys.router, prefix=settings.API_V1_STR)
     app.include_router(api_keys.router, prefix="/api/v1")
     app.include_router(vault_gateway.router, prefix=settings.API_V1_STR)
@@ -519,6 +524,7 @@ else:
     app.include_router(forensics.router, prefix=settings.API_V1_STR)
     app.include_router(forensics.router, prefix="/api/v1")
     app.include_router(integrations.router, prefix=settings.API_V1_STR)
+    app.include_router(integrations.router, prefix="/api/v1")
     app.include_router(rag.router, prefix=settings.API_V1_STR)
     app.include_router(mcp_proxy.router, prefix=settings.API_V1_STR)
     app.include_router(mcp_proxy.router, prefix="/api/v1")

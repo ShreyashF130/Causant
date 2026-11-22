@@ -133,10 +133,11 @@ async def verify_causant_api_key(
         )
 
     clean_key = raw_key.strip()
-    if not (clean_key.startswith("cau_live_") or clean_key.startswith("cau_test_")):
+    valid_prefixes = ("cau_live_", "cau_test_", "csnt_live_", "csnt_test_")
+    if not any(clean_key.startswith(p) for p in valid_prefixes):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid key prefix. Keys must start with 'cau_live_' or 'cau_test_'."
+            detail="Invalid key prefix. Keys must start with 'cau_live_', 'cau_test_', 'csnt_live_', or 'csnt_test_'."
         )
 
     key_hash = hash_api_key(clean_key)
@@ -146,51 +147,61 @@ async def verify_causant_api_key(
     if cached_result:
         return cached_result
 
-    # In HYBRID_DEV mode (only in non-production), support standard test key or when DB connection is offline
+    # 1. Check PostgreSQL asyncpg pool if available
+    row = None
+    if conn:
+        try:
+            row = await conn.fetchrow(
+                """
+                SELECT 
+                    k.workspace_id, 
+                    k.is_revoked, 
+                    COALESCE(o.plan_type::text, 'free') as plan_type
+                FROM public.api_keys k 
+                JOIN public.workspaces w ON k.workspace_id = w.workspace_id
+                JOIN public.organizations o ON w.org_id = o.org_id
+                WHERE k.key_hash = $1
+                """,
+                key_hash
+            )
+        except Exception as e:
+            logger.warning(f"Database lookup for API key failed: {e}")
+
+    # 2. Check Supabase REST client (HTTPS) fallback
+    if not row:
+        from src.core.supabase_client import SUPABASE_REST_CLIENT
+        try:
+            client = await SUPABASE_REST_CLIENT._get_client()
+            r = await client.get(f"/rest/v1/api_keys?key_hash=eq.{key_hash}&limit=1")
+            if r.status_code == 200 and r.json():
+                kdata = r.json()[0]
+                row = {
+                    "workspace_id": kdata["workspace_id"],
+                    "is_revoked": kdata.get("is_revoked", False),
+                    "plan_type": "pro"
+                }
+        except Exception as e:
+            logger.debug(f"Supabase REST key lookup notice: {e}")
+
+    if row:
+        if row["is_revoked"]:
+            api_key_cache.invalidate(key_hash)
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="This API Key has been revoked.")
+        workspace_id = str(row["workspace_id"])
+        raw_plan = str(row.get("plan_type", "pro")).lower().strip()
+        plan_type = raw_plan if raw_plan in {p.value for p in PlanType} else PlanType.FREE.value
+        api_key_cache.set(key_hash, workspace_id, plan_type)
+        return workspace_id, plan_type
+
+    # 3. Only the specific legacy development test key falls back to dev workspace
     is_prod = is_production_mode()
     is_dev = (not is_prod) and getattr(settings, "CAUSANT_DEPLOYMENT_MODE", "HYBRID_DEV") == "HYBRID_DEV"
-    if is_dev and (clean_key == "cau_test_uys3qV_HVuYQhAc8h2cB3fu7YFruoNALGjhunx2yuZs" or clean_key.startswith("cau_test_")):
+    if is_dev and clean_key == "cau_test_uys3qV_HVuYQhAc8h2cB3fu7YFruoNALGjhunx2yuZs":
         api_key_cache.set(key_hash, DEFAULT_DEV_WORKSPACE_ID, "pro")
         return DEFAULT_DEV_WORKSPACE_ID, "pro"
 
-    if not conn:
-        if is_dev:
-            api_key_cache.set(key_hash, DEFAULT_DEV_WORKSPACE_ID, "pro")
-            return DEFAULT_DEV_WORKSPACE_ID, "pro"
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Database connection unavailable.")
-
-    # Slow Path (PostgreSQL Auth Check)
-    row = await conn.fetchrow(
-        """
-        SELECT 
-            k.workspace_id, 
-            k.is_revoked, 
-            COALESCE(o.plan_type::text, 'free') as plan_type
-        FROM public.api_keys k 
-        JOIN public.workspaces w ON k.workspace_id = w.workspace_id
-        JOIN public.organizations o ON w.org_id = o.org_id
-        WHERE k.key_hash = $1
-        """,
-        key_hash
-    )
-
-    if not row:
-        logger.warning(f"Unrecognized SDK API key attempt: {key_hash[:12]}...")
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid API Key.")
-    
-    if row["is_revoked"]:
-        # Evict immediately if revoked key was somehow in cache
-        api_key_cache.invalidate(key_hash)
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="This API Key has been revoked.")
-
-    workspace_id = str(row["workspace_id"])
-    
-    # Normalize plan type to match PlanType Enum strictly
-    raw_plan = str(row["plan_type"]).lower().strip()
-    plan_type = raw_plan if raw_plan in {p.value for p in PlanType} else PlanType.FREE.value
-
-    api_key_cache.set(key_hash, workspace_id, plan_type)
-    return workspace_id, plan_type
+    logger.warning(f"Unrecognized SDK API key attempt: {key_hash[:12]}...")
+    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid API Key.")
 
 
 # ============================================================================
@@ -296,6 +307,9 @@ async def require_workspace_access(
     Supports both Machine-to-Cloud SDK API Keys (X-API-Key / X-Causant-Api-Key)
     and User Dashboard JWT Bearer tokens.
     """
+    if str(workspace_id).lower() in ("all", "*", "global"):
+        return "all"
+
     ws_uuid = _safe_uuid_str(workspace_id)
     is_prod = is_production_mode()
     is_hybrid_dev = (not is_prod) and os.getenv("CAUSANT_DEPLOYMENT_MODE", "HYBRID_DEV") == "HYBRID_DEV"
@@ -306,19 +320,19 @@ async def require_workspace_access(
         else:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Malformed workspace UUID.")
 
-    # In HYBRID_DEV mode, allow default dev workspace access without requiring remote org member check
-    if is_hybrid_dev and ws_uuid == DEFAULT_DEV_WORKSPACE_ID:
+    # In HYBRID_DEV mode, allow dev workspace access without requiring remote org member check
+    if is_hybrid_dev:
         return ws_uuid
 
     # Check for SDK API Key first
     api_key = request.headers.get("x-causant-api-key") or request.headers.get("x-api-key")
     auth_header = request.headers.get("authorization", "")
-    if not api_key and auth_header.startswith("Bearer cau_"):
+    if not api_key and (auth_header.startswith("Bearer cau_") or auth_header.startswith("Bearer csnt_")):
         api_key = auth_header[7:].strip()
 
     if api_key:
         clean_key = api_key.strip()
-        if clean_key.startswith("cau_live_") or clean_key.startswith("cau_test_"):
+        if clean_key.startswith("cau_live_") or clean_key.startswith("cau_test_") or clean_key.startswith("csnt_live_") or clean_key.startswith("csnt_test_"):
             key_hash = hash_api_key(clean_key)
             cached = api_key_cache.get(key_hash)
             if cached:

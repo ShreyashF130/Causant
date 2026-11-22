@@ -10,7 +10,9 @@ from __future__ import annotations
 import os
 import re
 import time
+import shutil
 import logging
+import functools
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
@@ -186,6 +188,82 @@ ONNX_MODELS = {
 }
 
 
+def ensure_models_available(target_dir: Optional[str] = None) -> Path:
+    """
+    Ensures ONNX models are available for in-process inference, checking in priority order:
+    1. os.getenv("CAUSANT_MODEL_CACHE_DIR") or os.getenv("CAUSANT_MODELS_DIR")
+    2. ~/.cache/causant/models/ (or target_dir if provided)
+    3. Any existing local workspace model cache (e.g. C:\\Users\\Shreyash\\Causant\\models or package cache)
+       and automatically copies/caches them into ~/.cache/causant/models/
+    4. Downloads from Hugging Face if not present locally (ProtectAI DeBERTa-v3 & MiniLM).
+    """
+    user_cache = Path(os.path.expanduser("~/.cache/causant/models")).resolve()
+    dest_dir = Path(target_dir).resolve() if target_dir else user_cache
+
+    # 1. Custom environment variable
+    env_dir = os.getenv("CAUSANT_MODEL_CACHE_DIR") or os.getenv("CAUSANT_MODELS_DIR")
+    if env_dir:
+        p = Path(env_dir).resolve()
+        if p.exists() and (p / "minilm-embedding-onnx").exists():
+            return p
+
+    # 2. Check destination cache directory (~/.cache/causant/models)
+    if dest_dir.exists() and (dest_dir / "minilm-embedding-onnx").exists():
+        return dest_dir
+
+    # 3. Discover existing local workspace model cache
+    candidates: List[Path] = [
+        Path(r"C:\Users\Shreyash\Causant\models"),
+        Path.cwd() / "models",
+    ]
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        candidates.append(parent / "models")
+    for parent in Path.cwd().parents:
+        candidates.append(parent / "models")
+
+    found_src: Optional[Path] = None
+    for cand in candidates:
+        if cand.is_dir() and (cand / "minilm-embedding-onnx").exists():
+            found_src = cand.resolve()
+            break
+
+    if found_src:
+        logger.info(f"[Causant Models] Discovered local models at {found_src}. Populating cache at {dest_dir}...")
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        for folder in ["deberta-injection-onnx", "minilm-embedding-onnx"]:
+            src_f = found_src / folder
+            dst_f = dest_dir / folder
+            if src_f.exists() and not dst_f.exists():
+                try:
+                    shutil.copytree(str(src_f), str(dst_f))
+                except Exception as ex:
+                    logger.warning(f"Could not copy {src_f} to {dst_f}: {ex}")
+                    return found_src
+        return dest_dir
+
+    # 4. Fallback: Download from Hugging Face
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    logger.info(f"[Causant Models] Downloading models from Hugging Face to {dest_dir}...")
+    try:
+        from huggingface_hub import hf_hub_download
+        for key, config in ONNX_MODELS.items():
+            folder_dir = dest_dir / config["folder"]
+            folder_dir.mkdir(parents=True, exist_ok=True)
+            for fname in [config["model_file"], config["tokenizer_file"]]:
+                target_file = folder_dir / fname
+                if not target_file.exists():
+                    try:
+                        downloaded = hf_hub_download(repo_id=config["repo"], filename=fname)
+                        shutil.copy(downloaded, str(target_file))
+                    except Exception as err:
+                        logger.warning(f"Could not download {fname} for {key}: {err}")
+        return dest_dir
+    except Exception as ex:
+        logger.error(f"[Causant Models] Automated model download failed: {ex}")
+        return dest_dir
+
+
 class PyTorchFreeModelManager:
     """
     Singleton JIT Downloader & Zero-Copy Execution Engine.
@@ -216,31 +294,7 @@ class PyTorchFreeModelManager:
             p = Path(models_dir).resolve()
             if p.exists() and (p / "minilm-embedding-onnx").exists():
                 return p
-
-        env_dir = os.getenv("CAUSANT_MODELS_DIR")
-        if env_dir:
-            p = Path(env_dir).resolve()
-            if p.exists() and (p / "minilm-embedding-onnx").exists():
-                return p
-
-        # Check relative paths from file location and cwd
-        here = Path(__file__).resolve()
-        for parent in here.parents:
-            cand = parent / "models"
-            if cand.is_dir() and (cand / "minilm-embedding-onnx").exists():
-                return cand.resolve()
-
-        cwd = Path.cwd().resolve()
-        for parent in [cwd, *cwd.parents]:
-            cand = parent / "models"
-            if cand.is_dir() and (cand / "minilm-embedding-onnx").exists():
-                return cand.resolve()
-
-        if models_dir:
-            return Path(models_dir).resolve()
-        if env_dir:
-            return Path(env_dir).resolve()
-        return Path("models").resolve()
+        return ensure_models_available(target_dir=models_dir)
 
     def _download_asset(self, repo: str, filename: str) -> str:
         """Downloads the bare minimum binaries to ~/.cache/huggingface/hub."""
@@ -341,9 +395,10 @@ class PyTorchFreeModelManager:
                     pass
         return self._cached_inj_emb, self._cached_ben_emb
 
+    @functools.lru_cache(maxsize=4096)
     def evaluate_injection(self, text: str) -> float:
         """
-        Calibrated Hybrid Ensemble threat detection:
+        Calibrated Hybrid Ensemble threat detection with thread-safe LRU caching:
         Combines DeBERTa-v3 with Contrastive Semantic & Structural Pivot Classifier
         and Hard-Negative context guards.
         """
@@ -396,14 +451,8 @@ class PyTorchFreeModelManager:
 
         return raw_deberta
 
-    def compute_embedding(self, text: str) -> np.ndarray:
-        """
-        Computes MiniLM sentence embedding via zero-copy ONNX inference.
-        Returns 384-dimensional normalized float32 numpy array.
-        """
-        if not text:
-            return np.zeros(384, dtype=np.float32)
-
+    @functools.lru_cache(maxsize=4096)
+    def _cached_embedding(self, text: str) -> np.ndarray:
         if "semantic_embedder" in self.sessions:
             try:
                 tokenizer = self.tokenizers["semantic_embedder"]
@@ -443,3 +492,49 @@ class PyTorchFreeModelManager:
             "[Causant ML] ONNX semantic_embedder session is not loaded. "
             "Ensure models/minilm-embedding-onnx/model.onnx exists and onnxruntime is installed."
         )
+
+    def compute_embedding(self, text: str, bypass_cache: bool = False) -> np.ndarray:
+        """
+        Computes MiniLM sentence embedding via zero-copy ONNX inference with LRU caching.
+        Returns 384-dimensional normalized float32 numpy array.
+        """
+        if not text:
+            return np.zeros(384, dtype=np.float32)
+
+        if bypass_cache:
+            if "semantic_embedder" in self.sessions:
+                try:
+                    tokenizer = self.tokenizers["semantic_embedder"]
+                    session = self.sessions["semantic_embedder"]
+                    encoded = tokenizer.encode(text)
+
+                    inputs = {
+                        "input_ids": np.array([encoded.ids], dtype=np.int64),
+                        "attention_mask": np.array([encoded.attention_mask], dtype=np.int64)
+                    }
+                    if "token_type_ids" in self.session_input_names.get("semantic_embedder", []):
+                        inputs["token_type_ids"] = np.array([encoded.type_ids], dtype=np.int64)
+
+                    outputs = session.run(None, inputs)
+                    token_embeddings = outputs[0]  # [1, seq_len, 384]
+                    attention_mask = inputs["attention_mask"]
+
+                    # Mean Pooling
+                    mask_expanded = np.broadcast_to(
+                        np.expand_dims(attention_mask, -1),
+                        token_embeddings.shape
+                    ).astype(float)
+                    sum_embeddings = np.sum(token_embeddings * mask_expanded, axis=1)
+                    sum_mask = np.clip(mask_expanded.sum(axis=1), a_min=1e-9, a_max=None)
+                    mean_pooled = sum_embeddings / sum_mask
+
+                    # L2 Normalization
+                    norm = np.linalg.norm(mean_pooled, ord=2, axis=1, keepdims=True)
+                    norm = np.clip(norm, a_min=1e-12, a_max=None)
+                    return (mean_pooled / norm)[0].astype(np.float32)
+                except Exception as ex:
+                    raise RuntimeError(
+                        f"[Causant ML] ONNX MiniLM embedding computation failed: {ex}"
+                    ) from ex
+
+        return self._cached_embedding(text).copy()

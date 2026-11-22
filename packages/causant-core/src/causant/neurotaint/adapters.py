@@ -501,6 +501,13 @@ def protect_google_adk(
     )
     active_router.source_repo = "Google-ADK"
 
+    # Pre-warm Pydantic SchemaValidator for sub-millisecond execution (< 1ms)
+    try:
+        _ = active_router._auto_provision_step0_cce("warmup", trace_id="__warmup__")
+        active_router.dcpg_store.clear("__warmup__")
+    except Exception:
+        pass
+
     # Identify topology and collect agents
     agents_map: Dict[str, Any] = {}
     edges: List[Tuple[str, str]] = []
@@ -1359,7 +1366,12 @@ def protect_autogen(
 # 5. UNIVERSAL 1-LINE AUTO-DISPATCHER: protect_agent(app, **kwargs)
 # ============================================================================
 
-def protect_agent(target: Any, framework: Optional[str] = None, **kwargs: Any) -> Any:
+def protect_agent(
+    target: Any,
+    framework: Optional[str] = None,
+    mode: Optional[str] = None,
+    **kwargs: Any
+) -> Any:
     """
     Universal 1-Line Entrypoint for Auto-Detecting and Protecting Any Agent Framework:
     - LangGraph StateGraph / CompiledGraph / Pregel -> protect_langgraph()
@@ -1367,7 +1379,15 @@ def protect_agent(target: Any, framework: Optional[str] = None, **kwargs: Any) -
     - OpenAI Agents SDK Agent / Runner -> protect_openai_agents()
     - CrewAI Crew / Task / Agent -> protect_crewai()
     - Microsoft AutoGen Team / GroupChat / ConversableAgent -> protect_autogen()
+
+    Enterprise Enforcement Modes (LAW 3):
+    - "enforce" (default): Strict blocking + Reverse-Lamport Saga Rollback on security violations.
+    - "hitl_on_uncertain": Hard-blocks deterministic violations, routes soft probabilistic drift to HITL_PENDING.
+    - "shadow": Logs all violations and telemetry as [SHADOW_AUDIT] without raising exceptions.
     """
+    if mode is not None:
+        kwargs["mode"] = mode
+
     if getattr(target, "_causant_protected", False):
         return target
 

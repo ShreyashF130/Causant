@@ -28,6 +28,7 @@ from causant.neurotaint.normalizer import (
     canonicalize_tokens,
     extract_normalized_literals,
     normalize_amount_literal,
+    inspect_text_for_threat,
 )
 
 logger = logging.getLogger("causant.neurotaint.model_provider")
@@ -339,6 +340,12 @@ class EmbeddedONNXProvider(BaseZone1Provider, BaseZone4Provider):
             + (0.50 if quarantined_entities else 0.0)
             + (0.60 if quarantined_cats else 0.0)
         )
+
+        threat_check = inspect_text_for_threat(text)
+        if threat_check["is_threat"]:
+            risk_score = max(risk_score, float(threat_check["confidence"]))
+            if not directive_spans:
+                directive_spans = [text[:200]]
 
         return Zone1ScanResult(
             risk_score=float(risk_score),
