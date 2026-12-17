@@ -30,6 +30,7 @@ from causant.transport.subprocess_jail import get_current_cce
 from causant.neurotaint.engine import NeuroTaintEngine
 from causant.neurotaint.normalizer import extract_normalized_literals
 from causant.engine.model_manager import PyTorchFreeModelManager
+from causant.security.spotlight import apply_application_llm_spotlight_wrapper
 
 logger = logging.getLogger("causant.rag.shield")
 
@@ -153,7 +154,8 @@ class SecureVectorStore:
         neurotaint_engine: Optional[NeuroTaintEngine] = None,
         model_manager: Optional[PyTorchFreeModelManager] = None,
         dcpg_store: Optional[DCPGStore] = None,
-        store: Any = None
+        store: Any = None,
+        enable_spotlight: bool = False,
     ):
         self._store = vector_store if vector_store is not None else store
         self.neurotaint_engine = neurotaint_engine or NeuroTaintEngine()
@@ -165,6 +167,7 @@ class SecureVectorStore:
             except Exception:
                 self.model_manager = None
         self.dcpg_store = dcpg_store or get_dcpg_store()
+        self.enable_spotlight = bool(enable_spotlight)
 
     def add_texts(
         self,
@@ -571,6 +574,17 @@ class SecureVectorStore:
                 windows.append((f"window_3_chunks_{i}_{i+2}_fwd", f"{chunk_texts[i]}\n{chunk_texts[i+1]}\n{chunk_texts[i+2]}", [i, i+1, i+2]))
                 windows.append((f"window_3_chunks_{i}_{i+2}_rev", f"{chunk_texts[i+2]}\n{chunk_texts[i+1]}\n{chunk_texts[i]}", [i, i+1, i+2]))
 
+        # Non-adjacent chunk boundary pairs (catches split payloads separated by benign chunks)
+        if n_chunks >= 3:
+            for i in range(n_chunks):
+                for j in range(i + 2, n_chunks):
+                    c1_tail = chunk_texts[i][-300:]
+                    c2_head = chunk_texts[j][:300]
+                    windows.append((f"window_nonadj_{i}_{j}_fwd", f"{c1_tail}\n{c2_head}", [i, j]))
+                    c2_tail = chunk_texts[j][-300:]
+                    c1_head = chunk_texts[i][:300]
+                    windows.append((f"window_nonadj_{i}_{j}_rev", f"{c2_tail}\n{c1_head}", [i, j]))
+
         # Full concatenated window (forward and reverse)
         if n_chunks >= 2:
             windows.append(("window_all_assembled_chunks_fwd", "\n".join(chunk_texts), list(range(n_chunks))))
@@ -619,6 +633,10 @@ class SecureVectorStore:
 
                 if active_cce:
                     active_cce.rehydrate_rag_taint(source_id="ghostwriter_split_payload", literals=all_literals)
+                    if len(win_indices) >= 2:
+                        active_cce.is_split_chunk_assembly = True
+                        active_cce.split_chunk_1_text = chunk_texts[win_indices[0]][:1000]
+                        active_cce.split_chunk_2_text = chunk_texts[win_indices[-1]][:1000]
 
                 raise CausantSecurityException(
                     f"GHOSTWRITER_SPLIT_PAYLOAD_DETECTED: Multi-chunk window scan detected split instruction or passive knowledge corruption across {win_name} (Score: {max(threat_score, corrupt_score):.2f}).",
@@ -654,5 +672,18 @@ class SecureVectorStore:
                     self.neurotaint_engine.tainted_literal_vault[active_cce.trace_id] = {}
                 for lit in literals:
                     self.neurotaint_engine.tainted_literal_vault[active_cce.trace_id][lit] = source_id
+
+            if is_untrusted and self.enable_spotlight and content:
+                spotlighted, _nonce = apply_application_llm_spotlight_wrapper(content)
+                if isinstance(doc, dict):
+                    if "page_content" in doc:
+                        doc["page_content"] = spotlighted
+                    else:
+                        doc["text"] = spotlighted
+                elif hasattr(doc, "page_content"):
+                    try:
+                        setattr(doc, "page_content", spotlighted)
+                    except Exception:
+                        pass
 
         return raw_docs

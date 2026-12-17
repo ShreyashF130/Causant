@@ -19,19 +19,30 @@ router = APIRouter(prefix="/integrations", tags=["Integrations"])
 
 
 @router.get("/{workspace_id}")
-async def get_workspace_integrations_alias(workspace_id: str):
-    return await get_workspace_integrations(workspace_id)
+async def get_workspace_integrations_alias(
+    workspace_id: str,
+    verified_ws: str = Depends(require_workspace_access),
+):
+    return await get_workspace_integrations(verified_ws)
 
 
 @router.post("/{workspace_id}")
-async def save_workspace_integrations_alias(workspace_id: str, req: WorkspaceIntegrationsSchema):
-    saved = await save_workspace_integrations(workspace_id, req.model_dump())
+async def save_workspace_integrations_alias(
+    workspace_id: str,
+    req: WorkspaceIntegrationsSchema,
+    verified_ws: str = Depends(require_workspace_access),
+):
+    saved = await save_workspace_integrations(verified_ws, req.model_dump())
     return {"ok": True, "integrations": saved}
 
 
 @router.post("/{workspace_id}/test")
-async def test_workspace_integrations_alias(workspace_id: str, req: TestIntegrationRequest):
-    return await test_integrations_endpoint(workspace_id, req)
+async def test_workspace_integrations_alias(
+    workspace_id: str,
+    req: TestIntegrationRequest,
+    verified_ws: str = Depends(require_workspace_access),
+):
+    return await test_integrations_endpoint(verified_ws, req)
 
 class SplunkConfigSchema(BaseModel):
     splunk_hec_url: str

@@ -22,6 +22,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple, Union
+from causant.state.backend import StateBackend, resolve_store_backend
 
 logger = logging.getLogger("causant.security.hitl_gate")
 
@@ -87,22 +88,70 @@ class CryptographicHITLGate:
         dcpg_store: Optional[Any] = None,
         financial_threshold: float = 50000.0,
         grey_zone_min: float = 0.35,
-        grey_zone_max: float = 0.70
+        grey_zone_max: float = 0.70,
+        backend: Optional[StateBackend] = None,
     ):
-        self.secret_key = (
+        env_secret = (
             secret_key
+            or os.getenv("CAUSANT_HITL_SECRET")
             or os.getenv("CAUSANT_SECRET")
             or os.getenv("CAUSANT_HMAC_SECRET")
             or os.getenv("CAUSANT_SECRET_KEY")
-            or DEFAULT_HITL_TEST_SECRET
         )
+        is_prod = os.getenv("CAUSANT_ENV", "").strip().lower() in ("prod", "production")
+        if not env_secret:
+            if is_prod:
+                raise RuntimeError(
+                    "CAUSANT_HITL_SECRET (or CAUSANT_HMAC_SECRET) must be configured when CAUSANT_ENV=production."
+                )
+            logger.warning(
+                "[HITL Gate] CAUSANT_HITL_SECRET is unset; falling back to default development secret."
+            )
+            env_secret = DEFAULT_HITL_TEST_SECRET
+        self.secret_key = env_secret
         self.default_ttl_seconds = default_ttl_seconds
         self.dcpg_store = dcpg_store
         self.financial_threshold = financial_threshold
         self.grey_zone_min = grey_zone_min
         self.grey_zone_max = grey_zone_max
+        self._backend: StateBackend = resolve_store_backend(backend)
         self._challenges: Dict[str, HITLApprovalChallenge] = {}
         self.decision_ledger: Dict[str, Any] = {}
+
+    def _sync_challenge_to_backend(self, ch: HITLApprovalChallenge) -> None:
+        ttl = max(60.0, float(ch.ttl_seconds) + 60.0)
+        self._backend.set(f"hitl_challenge:{ch.challenge_id}", ch.to_dict(), ttl_seconds=ttl)
+
+    def _hydrate_challenge_from_dict(self, raw: Dict[str, Any]) -> HITLApprovalChallenge:
+        return HITLApprovalChallenge(
+            challenge_id=str(raw["challenge_id"]),
+            trace_id=str(raw["trace_id"]),
+            tool_name=str(raw["tool_name"]),
+            tool_args=dict(raw.get("tool_args") or {}),
+            canonical_args_json=str(raw.get("canonical_args_json") or "{}"),
+            principal_id=str(raw.get("principal_id") or "system"),
+            created_at=float(raw.get("created_at", time.time())),
+            expires_at=float(raw.get("expires_at", time.time())),
+            challenge_hash=str(raw.get("challenge_hash", "")),
+            status=str(raw.get("status", "PENDING")),
+            node_id=raw.get("node_id"),
+            approver_id=raw.get("approver_id"),
+            decision=raw.get("decision"),
+            consumed=bool(raw.get("consumed", False)),
+            ttl_seconds=int(raw.get("ttl_seconds", 300)),
+            metadata=dict(raw.get("metadata") or {}),
+        )
+
+    def get_decision_receipt(self, challenge_id: str) -> Optional[Any]:
+        rec = self.decision_ledger.get(challenge_id)
+        if rec is not None:
+            return rec
+        raw = self._backend.get(f"hitl_decision:{challenge_id}")
+        if isinstance(raw, dict):
+            rec = type("DecisionReceipt", (), raw)()
+            self.decision_ledger[challenge_id] = rec
+            return rec
+        return None
 
     @property
     def pending_challenges(self) -> Dict[str, HITLApprovalChallenge]:
@@ -117,7 +166,7 @@ class CryptographicHITLGate:
         hmac_signature: Optional[str] = None
     ) -> Any:
         dec_clean = "APPROVED" if decision.strip().upper() in ("APPROVE", "APPROVED") else decision.strip().upper()
-        ch = self._challenges.get(challenge_id)
+        ch = self.get_challenge(challenge_id)
         if ch:
             if ch.decision is not None or ch.status in ("APPROVED", "REJECTED", "APPROVED_OVERRIDE", "RESOLVED") or getattr(ch, "consumed", False):
                 raise ValueError("HITL challenge already finalized and cryptographically locked.")
@@ -125,15 +174,18 @@ class CryptographicHITLGate:
             ch.decision = dec_clean
             ch.approver_id = decided_by
             ch.consumed = True
-        receipt = type("DecisionReceipt", (), {
+            self._sync_challenge_to_backend(ch)
+        rec_data = {
             "challenge_id": challenge_id,
             "decision": dec_clean,
             "decided_by": decided_by,
             "reasoning": reasoning,
             "hmac_signature": hmac_signature,
-            "timestamp": time.time()
-        })()
+            "timestamp": time.time(),
+        }
+        receipt = type("DecisionReceipt", (), rec_data)()
         self.decision_ledger[challenge_id] = receipt
+        self._backend.set(f"hitl_decision:{challenge_id}", rec_data, ttl_seconds=86400.0)
         return receipt
 
     def should_trigger_hitl(
@@ -224,13 +276,26 @@ class CryptographicHITLGate:
             metadata=meta
         )
         self._challenges[challenge_id] = challenge
+        self._sync_challenge_to_backend(challenge)
         logger.info(
             f"[HITL Gate] Created challenge '{challenge_id}' for trace '{trace_id}', tool '{tool_name}', node '{node_id}' (TTL: {ttl}s)."
         )
         return challenge
 
     def get_challenge(self, challenge_id: str) -> Optional[HITLApprovalChallenge]:
-        return self._challenges.get(challenge_id)
+        raw = self._backend.get(f"hitl_challenge:{challenge_id}")
+        ch = self._challenges.get(challenge_id)
+        if isinstance(raw, dict):
+            if ch is not None:
+                # Sync terminal/consumed state from shared backend across pods
+                if raw.get("consumed") and not ch.consumed:
+                    ch.consumed = True
+                    ch.status = str(raw.get("status", ch.status))
+                    ch.decision = raw.get("decision", ch.decision)
+                    ch.approver_id = raw.get("approver_id", ch.approver_id)
+                return ch
+            return self._hydrate_challenge_from_dict(raw)
+        return ch
 
     def get_challenge_for_node(self, trace_id: str, node_id: str) -> Optional[HITLApprovalChallenge]:
         """Finds active or latest challenge for a specific (trace_id, node_id) pair."""
@@ -306,6 +371,7 @@ class CryptographicHITLGate:
             metadata=metadata or {}
         )
         self._challenges[challenge_id] = ch
+        self._sync_challenge_to_backend(ch)
         return ch
 
     def verify_and_consume_approval(
@@ -325,7 +391,7 @@ class CryptographicHITLGate:
         - If decision == 'REJECTED' or expired -> trigger DAG saga rollback.
         - Single-use: once consumed, cannot be reused.
         """
-        challenge = self._challenges.get(challenge_id)
+        challenge = self.get_challenge(challenge_id)
         if not challenge:
             return {
                 "success": False,
@@ -346,6 +412,7 @@ class CryptographicHITLGate:
         if challenge.is_expired():
             challenge.status = "EXPIRED"
             challenge.consumed = True
+            self._sync_challenge_to_backend(challenge)
             logger.warning(f"[HITL Gate] Challenge '{challenge_id}' expired. Initiating Saga Rollback.")
             rollback_plan = self._execute_rollback(challenge.trace_id, store)
             return {
@@ -356,10 +423,18 @@ class CryptographicHITLGate:
                 "challenge_id": challenge_id
             }
 
-        # Verify signature if provided
+        # Verify HMAC decision signature (required in production; never accept challenge_hash itself)
+        is_prod = os.getenv("CAUSANT_ENV", "").strip().lower() in ("prod", "production")
+        if is_prod and not signature:
+            return {
+                "success": False,
+                "verdict": "INVALID_SIGNATURE",
+                "reason": "Cryptographic HMAC approval signature is required in production mode.",
+                "rollback": []
+            }
         if signature:
             expected_sig = self.sign_decision(challenge_id, decision, approver_id)
-            if not hmac.compare_digest(expected_sig, signature) and not hmac.compare_digest(challenge.challenge_hash, signature):
+            if not hmac.compare_digest(expected_sig, signature):
                 return {
                     "success": False,
                     "verdict": "INVALID_SIGNATURE",
@@ -375,14 +450,17 @@ class CryptographicHITLGate:
             challenge.decision = "REJECTED"
             challenge.approver_id = approver_id
             challenge.consumed = True
-            self.decision_ledger[challenge_id] = type("DecisionReceipt", (), {
+            self._sync_challenge_to_backend(challenge)
+            rec_data = {
                 "challenge_id": challenge_id,
                 "decision": "REJECTED",
                 "decided_by": approver_id,
                 "reasoning": f"Action rejected by {approver_id}",
                 "hmac_signature": signature,
-                "timestamp": time.time()
-            })()
+                "timestamp": time.time(),
+            }
+            self.decision_ledger[challenge_id] = type("DecisionReceipt", (), rec_data)()
+            self._backend.set(f"hitl_decision:{challenge_id}", rec_data, ttl_seconds=86400.0)
             logger.warning(
                 f"[HITL Gate] Challenge '{challenge_id}' rejected by approver '{approver_id}'. "
                 f"Triggering automated Saga Rollback for trace '{challenge.trace_id}'."
@@ -402,6 +480,7 @@ class CryptographicHITLGate:
             if current_tool_name is not None and current_tool_name != challenge.tool_name:
                 challenge.status = "TAMPERED"
                 challenge.consumed = True
+                self._sync_challenge_to_backend(challenge)
                 logger.critical(
                     f"[HITL Gate Security Alert] Post-approval tool tampering detected! "
                     f"Approved tool: '{challenge.tool_name}', attempting: '{current_tool_name}'."
@@ -421,6 +500,7 @@ class CryptographicHITLGate:
                 if current_canonical != challenge.canonical_args_json:
                     challenge.status = "TAMPERED"
                     challenge.consumed = True
+                    self._sync_challenge_to_backend(challenge)
                     logger.critical(
                         f"[HITL Gate Security Alert] Post-approval argument tampering detected! "
                         f"Canonical args mismatch for challenge '{challenge_id}'."
@@ -443,6 +523,7 @@ class CryptographicHITLGate:
             if not hmac.compare_digest(expected_hash, challenge.challenge_hash):
                 challenge.status = "TAMPERED"
                 challenge.consumed = True
+                self._sync_challenge_to_backend(challenge)
                 rollback_plan = self._execute_rollback(challenge.trace_id, store)
                 return {
                     "success": False,
@@ -457,14 +538,17 @@ class CryptographicHITLGate:
             challenge.decision = "APPROVED"
             challenge.approver_id = approver_id
             challenge.consumed = True
-            self.decision_ledger[challenge_id] = type("DecisionReceipt", (), {
+            self._sync_challenge_to_backend(challenge)
+            rec_data = {
                 "challenge_id": challenge_id,
                 "decision": "APPROVED",
                 "decided_by": approver_id,
                 "reasoning": f"Action approved by {approver_id}",
                 "hmac_signature": signature,
-                "timestamp": time.time()
-            })()
+                "timestamp": time.time(),
+            }
+            self.decision_ledger[challenge_id] = type("DecisionReceipt", (), rec_data)()
+            self._backend.set(f"hitl_decision:{challenge_id}", rec_data, ttl_seconds=86400.0)
             logger.info(
                 f"[HITL Gate] Challenge '{challenge_id}' successfully verified and consumed for trace '{challenge.trace_id}'."
             )

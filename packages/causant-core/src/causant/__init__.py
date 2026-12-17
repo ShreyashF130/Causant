@@ -77,6 +77,7 @@ from causant.neurotaint.topology import (
     set_reducer_secret_key,
     _UninstantiableCCEChannelType,
     extract_all_langgraph_edges,
+    WorkspacePolicyStore,
 )
 from causant.neurotaint.adapters import (
     protect_google_adk,
@@ -200,4 +201,5 @@ __all__ = [
     "Zone1ScanResult",
     "Zone4JudgeResult",
     "inspect_text_for_threat",
+    "WorkspacePolicyStore",
 ]

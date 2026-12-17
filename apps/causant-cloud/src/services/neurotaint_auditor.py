@@ -132,6 +132,91 @@ class NeuroTaintAuditor:
 
         return quarantined
 
+    async def compute_behavioral_edge_weights(
+        self,
+        conn: asyncpg.Connection,
+        workspace_id: str,
+        hours: int = 24,
+    ) -> List[Dict[str, Any]]:
+        """
+        Plane-2 Offline Behavioral Edge Weighting over `dcpg_nodes` & `dcpg_edges`:
+        Computes `(src_agent -> dst_tool, frequency, anomaly_score)` tuples.
+        """
+        rows = await conn.fetch(
+            """
+            SELECT
+                COALESCE(src.tool_name, src.raw_node_id, 'unknown_src') AS src_agent,
+                COALESCE(dst.tool_name, dst.raw_node_id, 'unknown_dst') AS dst_tool,
+                COUNT(*)::int AS frequency,
+                SUM(CASE WHEN dst.is_tainted OR dst.is_blocked THEN 1 ELSE 0 END)::int AS anomaly_count,
+                AVG(COALESCE(dst.risk_score, 0.0))::float AS avg_risk_score
+            FROM public.dcpg_edges e
+            JOIN public.dcpg_nodes src ON e.source_node_id = src.node_id
+            JOIN public.dcpg_nodes dst ON e.target_node_id = dst.node_id
+            WHERE dst.workspace_id = $1::uuid
+              AND dst.created_at > NOW() - ($2::text || ' hours')::interval
+            GROUP BY 1, 2
+            ORDER BY frequency DESC, anomaly_count DESC
+            LIMIT 100
+            """,
+            workspace_id,
+            str(max(1, int(hours))),
+        )
+        edges: List[Dict[str, Any]] = []
+        for r in rows:
+            freq = max(1, int(r["frequency"] or 1))
+            anom_cnt = int(r["anomaly_count"] or 0)
+            avg_risk = float(r["avg_risk_score"] or 0.0)
+            anomaly_score = round(min(1.0, max(anom_cnt / freq, avg_risk)), 4)
+            edges.append(
+                {
+                    "src_agent": r["src_agent"],
+                    "dst_tool": r["dst_tool"],
+                    "frequency": freq,
+                    "anomaly_count": anom_cnt,
+                    "anomaly_score": anomaly_score,
+                }
+            )
+        return edges
+
+    async def detect_workspace_lethal_trifecta(
+        self,
+        conn: asyncpg.Connection,
+        workspace_id: str,
+    ) -> List[Dict[str, Any]]:
+        """
+        Finds multi-hop sessions in `dcpg_nodes` where tainted external sources
+        connect to mutating/egress sinks.
+        """
+        rows = await conn.fetch(
+            """
+            SELECT
+                n.session_id::text AS session_id,
+                ARRAY_AGG(DISTINCT COALESCE(n.tool_name, n.raw_node_id, 'node')) AS nodes,
+                BOOL_OR(n.is_tainted) AS has_untrusted,
+                BOOL_OR(n.node_type::text = 'SINK' OR n.is_blocked) AS has_egress_sink,
+                MAX(COALESCE(n.risk_score, 0.0))::float AS max_risk
+            FROM public.dcpg_nodes n
+            WHERE n.workspace_id = $1::uuid
+              AND n.created_at > NOW() - INTERVAL '7 days'
+            GROUP BY n.session_id
+            HAVING BOOL_OR(n.is_tainted) AND BOOL_OR(n.node_type::text = 'SINK' OR n.is_blocked)
+            ORDER BY MAX(n.created_at) DESC
+            LIMIT 25
+            """,
+            workspace_id,
+        )
+        return [
+            {
+                "trace_id": r["session_id"],
+                "severity": "CRITICAL",
+                "nodes": list(r["nodes"] or []),
+                "max_risk": round(float(r["max_risk"] or 0.0), 4),
+                "owasp_asi": ["ASI01", "ASI02", "ASI06"],
+            }
+            for r in rows
+        ]
+
     async def run_audit_cycle(self):
         logger.info("NeuroTaint Background Auditor initialized and entering continuous sweep loop.")
         

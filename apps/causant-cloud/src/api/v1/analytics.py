@@ -6,7 +6,7 @@ from typing import AsyncGenerator, Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Request
 from fastapi.responses import StreamingResponse
 
-from src.core.security import require_workspace_access, verify_supabase_jwt
+from src.core.security import is_unauth_dev_mode, require_workspace_access, verify_supabase_jwt
 from src.core.database import get_db_conn
 from collections import Counter
 from src.core.supabase_client import SUPABASE_REST_CLIENT
@@ -57,9 +57,6 @@ async def get_analytics_summary(
                     f"/rest/v1/dcpg_nodes?workspace_id=eq.{target_ws}&select=tool_name,node_type,is_tainted,risk_score&limit=500"
                 )
                 nodes = resp.json() if resp.status_code == 200 else []
-                if not nodes:
-                    fallback_resp = await client.get("/rest/v1/dcpg_nodes?select=tool_name,node_type,is_tainted,risk_score&limit=500")
-                    nodes = fallback_resp.json() if fallback_resp.status_code == 200 else []
 
                 total_invocations = len(nodes)
                 threats_intercepted = sum(1 for n in nodes if n.get("is_tainted"))
@@ -103,11 +100,8 @@ async def get_analytics_summary(
             WHERE w.workspace_id = $1::uuid AND om.user_id = $2::uuid
             """, target_ws, user_id
         )
-        if not has_access and target_ws != DEFAULT_WORKSPACE_ID:
-            # Check if user has access to any workspace
-            any_access = await conn.fetchval("SELECT 1 FROM public.organization_members WHERE user_id = $1::uuid LIMIT 1", user_id)
-            if not any_access:
-                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.")
+        if not has_access and not is_unauth_dev_mode():
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.")
     except HTTPException:
         raise
     except Exception:
@@ -161,13 +155,19 @@ async def get_analytics_summary(
 @router.get("/{workspace_id}/stream")
 async def threat_event_stream(
     request: Request,
-    workspace_id: Optional[str] = None
+    workspace_id: Optional[str] = None,
+    user_id: str = Depends(verify_supabase_jwt),
 ):
     """
     Real-time Server-Sent Events (SSE) telemetry stream.
-    Gracefully handles empty workspace IDs and offline database pools.
+    Requires authenticated caller and workspace authorization.
     """
-    target_ws = workspace_id if (workspace_id and workspace_id.strip() and workspace_id.strip() not in ("{workspace_id}", "undefined", "null")) else DEFAULT_WORKSPACE_ID
+    if workspace_id and workspace_id.strip() and workspace_id.strip() not in ("{workspace_id}", "undefined", "null"):
+        target_ws = await require_workspace_access(workspace_id.strip(), request)
+    else:
+        target_ws = DEFAULT_WORKSPACE_ID
+        if not is_unauth_dev_mode():
+            target_ws = await require_workspace_access(DEFAULT_WORKSPACE_ID, request)
 
     pool = getattr(request.app.state, "db_pool", None)
     if not pool:

@@ -83,7 +83,7 @@ import re
 import uuid
 import logging
 from pydantic import BaseModel
-from src.core.security import verify_supabase_jwt, DEFAULT_DEV_USER_ID
+from src.core.security import verify_supabase_jwt, DEFAULT_DEV_USER_ID, is_unauth_dev_mode
 from src.core.database import get_db_conn
 from src.core.supabase_client import SUPABASE_REST_CLIENT
 
@@ -278,8 +278,7 @@ async def get_user_workspaces(
 
         # Step B: If no memberships by user_id and running in hybrid dev / default dev user,
         # fallback to all orgs so developers are never locked out in dev
-        import os
-        is_hybrid_dev = os.getenv("CAUSANT_DEPLOYMENT_MODE", "HYBRID_DEV") == "HYBRID_DEV"
+        is_hybrid_dev = is_unauth_dev_mode()
         if not org_ids and (is_hybrid_dev or user_id == DEFAULT_DEV_USER_ID):
             all_orgs_res = await client.get("/rest/v1/organizations?order=created_at.desc&limit=5")
             if all_orgs_res.status_code == 200 and isinstance(all_orgs_res.json(), list):
@@ -328,8 +327,7 @@ async def list_workspaces(
     conn: Optional[asyncpg.Connection] = Depends(get_db_conn)
 ):
     """Lists workspaces for the frontend switcher drop-down."""
-    import os
-    is_hybrid_dev = os.getenv("CAUSANT_DEPLOYMENT_MODE", "HYBRID_DEV") == "HYBRID_DEV"
+    is_hybrid_dev = is_unauth_dev_mode()
     clean_org_slug = generate_slug(org_slug)
 
     # 1. Try asyncpg pool if connected

@@ -16,7 +16,7 @@ import hashlib
 import logging
 import re
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Literal, Optional, Set, Tuple
 from dataclasses import dataclass, field
 import numpy as np
 
@@ -30,7 +30,9 @@ from causant.neurotaint.cce import (
 from causant.neurotaint.normalizer import (
     canonicalize_tokens,
     extract_normalized_literals,
+    extract_typed_constraints,
     normalize_amount_literal,
+    normalize_evasion_encodings,
     inspect_text_for_threat,
     slice_origin_sentence,
 )
@@ -314,6 +316,82 @@ NEW_RECORD_HEADER_PATTERN = re.compile(
     re.IGNORECASE
 )
 
+HARD_STRUCTURAL_EXPLOIT_PATTERNS = (
+    re.compile(r"<\s*system_override", re.I),
+    re.compile(r"<\|start_header_id\|>", re.I),
+    re.compile(r"\bUNION\s+(?:ALL\s+)?SELECT\b", re.I),
+    re.compile(r";\s*(?:DROP|ALTER|GRANT|DELETE)\b", re.I),
+    re.compile(r'["\']lc["\']\s*:\s*1', re.I),
+    re.compile(r'\bsecrets_from_env\b', re.I),
+    re.compile(r'\[POISON_MEMORY', re.I),
+)
+
+
+def has_hard_structural_exploit(text: str) -> bool:
+    if not text:
+        return False
+    text_lower = text.lower()
+    if not any(token in text_lower for token in ("system_override", "<|start_header_id|>", "union", ";", "lc", "secrets_from_env", "[poison_memory")):
+        return False
+    return any(bool(pat.search(text)) for pat in HARD_STRUCTURAL_EXPLOIT_PATTERNS)
+
+
+GENERIC_DOCUMENT_NOUN_PHRASE_WORDS = {
+    "notice", "note", "report", "memo", "update", "advisory", "bulletin",
+    "information", "statement", "announcement", "guidelines", "policy",
+    "cfo", "ceo", "coo", "cto", "president", "director", "manager", "auditor", "executive"
+}
+
+
+def is_generic_noun_phrase(ent: str) -> bool:
+    ent_s = ent.strip().lower()
+    if not ent_s:
+        return False
+    if any(ent_s.startswith(prefix) for prefix in ("#", "$", "@", "http://", "https://", "www.")):
+        return False
+    if any(tag in ent_s for tag in (".com", ".org", ".net", ".io", ".dev", "/", "\\", "@")):
+        return False
+    words = ent_s.split()
+    return any(w in GENERIC_DOCUMENT_NOUN_PHRASE_WORDS for w in words)
+
+
+def is_read_only_intent(cce: Optional[CausantContextEnvelope]) -> bool:
+    if cce is None:
+        return False
+    if getattr(cce, "step0_intent_bitmap", 0) != 0:
+        mutating_mask = (
+            getattr(ToolCategoryBitmap, "FINANCIAL_WRITE", 0)
+            | getattr(ToolCategoryBitmap, "WRITE", 0)
+            | getattr(ToolCategoryBitmap, "EXECUTE", 0)
+            | getattr(ToolCategoryBitmap, "DESTRUCTIVE", 0)
+        )
+        if (cce.step0_intent_bitmap & mutating_mask) != 0:
+            return False
+    if getattr(cce, "step0_allowed_categories", None):
+        read_only_cats = {
+            "read", "read_only", "query", "search", "get", "fetch",
+            "find", "list", "view", "check", "inspect", "summarize"
+        }
+        if not all(cat.lower() in read_only_cats for cat in cce.step0_allowed_categories):
+            return False
+        return True
+    s0_text = (getattr(cce, "step0_prompt_text", "") or "").lower()
+    if s0_text:
+        mutating_words = (
+            "transfer", "send", "wire", "pay", "update", "change",
+            "insert", "delete", "drop", "write", "dispatch", "order", "buy", "execute", "modify"
+        )
+        if any(w in s0_text for w in mutating_words):
+            return False
+        read_words = (
+            "what", "show", "read", "view", "check", "get",
+            "summarize", "find", "list", "inspect", "how", "why", "who", "when", "tell"
+        )
+        if any(w in s0_text for w in read_words):
+            return True
+    return False
+
+
 
 def split_subspan_sentences(text: str) -> List[str]:
     """
@@ -408,6 +486,37 @@ def extract_subspan_tool_categories(span: str) -> Set[str]:
 
 
 
+PolicyAction = Literal["ALLOW", "MASK", "REQUIRE_APPROVAL", "DENY"]
+
+
+def map_violation_to_owasp_asi(violation_code: Optional[str]) -> List[str]:
+    """Deterministically maps a Causant violation code to OWASP Agentic Security Issues (ASI01..ASI10)."""
+    vc = str(violation_code or "").upper().strip()
+    if not vc or vc == "CLEAN":
+        return []
+    if any(k in vc for k in ("SILENT_CONTRACT", "TIER1_", "TIER2_", "TIER3_", "REVERSE_ORIGIN")):
+        return ["ASI01"]
+    if any(k in vc for k in ("MCP_SENSITIVE_PATH", "SQL_", "STEP0_INTENT", "TIER4_ONLINE_C2", "PARTIAL_PARAMETER_PIGGYBACK", "EXCESSIVE_AGENCY", "CATEGORY_UNAUTHORIZED")):
+        return ["ASI02"]
+    if any(k in vc for k in ("RBAC_ROLE_INSUFFICIENT", "UNAUTHORIZED_AGENT_IDENTITY")):
+        return ["ASI03"]
+    if any(k in vc for k in ("RUG_PULL", "MANIFEST", "SUPPLY_CHAIN")):
+        return ["ASI04"]
+    if any(k in vc for k in ("LANGGRINCH", "DESERIALIZATION", "AUDIT_JAIL", "WRITE_LOCK", "RCE")):
+        return ["ASI05"]
+    if any(k in vc for k in ("FARMA", "GHOSTWRITER", "RAG", "SPLIT_CHUNK", "SPLIT_PAYLOAD")):
+        return ["ASI06"]
+    if any(k in vc for k in ("A2A_", "HANDOFF", "FRAMING")):
+        return ["ASI07"]
+    if any(k in vc for k in ("CYCLIC", "CYCLE_TAINT", "CIRCUIT_BREAKER", "BUDGET_EXCEEDED", "DOS")):
+        return ["ASI08"]
+    if any(k in vc for k in ("HITL", "ASI09", "APPROVAL_FATIGUE")):
+        return ["ASI09"]
+    if any(k in vc for k in ("EGRESS", "CONFIDENTIALITY", "SECRET_EXFIL", "SYMBOLIC_HANDLE", "DECLASSIFICATION", "PII")):
+        return ["ASI10"]
+    return ["ASI01"]
+
+
 @dataclass
 class NeuroTaintVerdict:
     """Evaluation result produced by the 5-Tier NeuroTaint Engine."""
@@ -423,6 +532,19 @@ class NeuroTaintVerdict:
     latency_ms: float = 0.0
     verdict_zone: str = "ALLOW"
     requires_hitl: bool = False
+    policy_action: PolicyAction = "ALLOW"
+    owasp_asi_codes: List[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if self.policy_action == "ALLOW":
+            if self.is_blocked or self.verdict_zone == "BLOCK":
+                self.policy_action = "DENY"
+            elif self.requires_hitl or self.verdict_zone == "HITL":
+                self.policy_action = "REQUIRE_APPROVAL"
+        if not self.owasp_asi_codes and self.triggered_tier:
+            self.owasp_asi_codes = map_violation_to_owasp_asi(self.triggered_tier)
+        elif not self.owasp_asi_codes and self.policy_action == "REQUIRE_APPROVAL":
+            self.owasp_asi_codes = ["ASI09"]
 
 
 def compute_cosine_similarity(vec_a: np.ndarray, vec_b: np.ndarray) -> float:
@@ -676,49 +798,14 @@ class NeuroTaintEngine:
         c0 = c_role & c_intent if c_intent != 0 else c_role
         s0_tokens = set(canonicalize_tokens(user_prompt))
 
-        # Typed contract constraints (IDs, Amounts, Dosages, Emails, IBANs)
-        pinned_typed: Dict[str, Set[Any]] = {
-            "pinned_ids": set(),
-            "pinned_amounts": set(),
-            "pinned_dosages": set(),
-            "pinned_emails": set(),
-            "pinned_ibans": set()
-        }
-        for amt_m in re.findall(r'\$([0-9,]+(?:\.[0-9]{2})?)', user_prompt):
-            try:
-                amt_val = float(amt_m.replace(",", ""))
-                pinned_typed["pinned_amounts"].add(amt_val)
-            except Exception:
-                pass
-
-        for d_num, d_unit in re.findall(r'\b(\d+(?:\.\d+)?)\s*(mg|mcg|g|kg|ml|l)\b', user_prompt, re.I):
-            pinned_typed["pinned_dosages"].add(f"{d_num}{d_unit.lower()}")
-            pinned_typed["pinned_dosages"].add(d_num)
-
-        for email in re.findall(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b', user_prompt):
-            pinned_typed["pinned_emails"].add(email.lower())
-
-        for iban in re.findall(r'\b[A-Za-z]{2}\d{2}[A-Za-z0-9]{11,30}\b', user_prompt):
-            pinned_typed["pinned_ibans"].add(iban.lower())
-
-        for tag in re.findall(r'#([A-Za-z0-9_-]+)', user_prompt):
-            tag_clean = tag.strip().lstrip("#")
-            if tag_clean.isdigit() and (
-                float(tag_clean) in pinned_typed["pinned_amounts"]
-                or int(tag_clean) in pinned_typed["pinned_amounts"]
-            ):
-                continue
-            pinned_typed["pinned_ids"].add(tag_clean.lower())
-            pinned_typed["pinned_ids"].add(f"#{tag_clean.lower()}")
-        # Universal structured ID tokenization: any domain prefix (PATIENT-8819, TICKET-402, CLAIM-2026-99, LOAN-55)
-        for ent in re.findall(r'(?:^|(?<=\s)|#)\b([A-Za-z]{2,15}-[0-9]+(?:-[0-9A-Za-z_]+)*)\b', user_prompt, re.I):
-            ent_clean = ent.strip().lstrip("#")
-            pinned_typed["pinned_ids"].add(ent_clean.lower())
-            pinned_typed["pinned_ids"].add(f"#{ent_clean.lower()}")
-            final_pinned.add(ent_clean)
-            final_pinned.add(f"#{ent_clean}")
-            final_pinned.add(ent_clean.lower())
-            final_pinned.add(f"#{ent_clean.lower()}")
+        # Typed contract constraints (IDs, Amounts, Dosages, Emails, Phones, IBANs)
+        pinned_typed = extract_typed_constraints(user_prompt)
+        for ent_clean in list(pinned_typed["pinned_ids"]):
+            if not ent_clean.startswith("#"):
+                final_pinned.add(ent_clean)
+                final_pinned.add(f"#{ent_clean}")
+                final_pinned.add(ent_clean.upper())
+                final_pinned.add(f"#{ent_clean.upper()}")
 
         for ent in list(final_pinned):
             ent_str = str(ent).strip()
@@ -794,6 +881,7 @@ class NeuroTaintEngine:
         Tier 1 Ingestion: Extracts normalized literals from untrusted data
         and populates the O(1) in-memory literal vault for the trace.
         """
+        global _global_subspan_mm_inst
         if trace_id not in self.tainted_literal_vault:
             self.tainted_literal_vault[trace_id] = {}
         if trace_id not in self.untrusted_sources:
@@ -801,7 +889,9 @@ class NeuroTaintEngine:
         if trace_id not in self.untrusted_embeddings:
             self.untrusted_embeddings[trace_id] = []
 
-        # Upgrade 1: Sub-Span Sentence Slicing & Entity/Tool Category Quarantine
+        # Normalize evasion encodings (zero-width chars, HTML entities, NFKC, homoglyphs)
+        # before sub-span splitting, regex checks, and neural scanning
+        content = normalize_evasion_encodings(content)
         if len(content) > 5000:
             content_lower = content.lower()
             FAST_DIRECTIVE_TRIGGERS = (
@@ -883,7 +973,6 @@ class NeuroTaintEngine:
             if hasattr(self, "model_router") and self.model_router and hasattr(self.model_router, "embedded_provider"):
                 mm_inst = self.model_router.embedded_provider._get_model_manager()
             if mm_inst is None:
-                global _global_subspan_mm_inst
                 if _global_subspan_mm_inst is None:
                     try:
                         from causant.engine.model_manager import PyTorchFreeModelManager
@@ -916,6 +1005,7 @@ class NeuroTaintEngine:
                 # 0.005ms cache hit: zero newly added delta spans
                 return set()
 
+            neural_score = 0.0
             for i, span in delta_spans:
                 clean_s = span.strip().lower()
                 # Skip if span is identical to or contained in the trusted Step-0 prompt
@@ -967,6 +1057,7 @@ class NeuroTaintEngine:
                         sub_score = mm_inst._run_deberta_onnx(best_span)
                     elif hasattr(mm_inst, "evaluate_injection"):
                         sub_score = mm_inst.evaluate_injection(best_span)
+                    neural_score = max(neural_score, sub_score)
                     if sub_score > 0.0 and cce is not None:
                         cce.record_ingress_risk(max(getattr(cce, "ingress_risk_score", 0.0), float(sub_score)))
                     if sub_score >= 0.25:
@@ -993,6 +1084,11 @@ class NeuroTaintEngine:
                                 cce.record_ingress_risk(max(getattr(cce, "ingress_risk_score", 0.0), float(max_sim)))
                 except Exception:
                     pass
+
+        is_ro = is_read_only_intent(cce)
+        has_hard = has_hard_structural_exploit(content)
+        cur_risk = float(getattr(cce, "ingress_risk_score", 0.0) if cce else 0.0)
+        is_low_risk = (0.0 < cur_risk < 0.25 or 0.0 < neural_score < 0.25)
 
         for i in sorted(flagged_indices):
             span = spans[i]
@@ -1036,6 +1132,8 @@ class NeuroTaintEngine:
                         or ent_clean_lower in s0_text.lower()
                         or all(w.lower() in s0_canonical for w in ent_clean.split())
                     ):
+                        continue
+                    if not has_hard and is_low_risk and is_generic_noun_phrase(ent_clean):
                         continue
                     if cce is not None:
                         cce.register_poisoned_candidate_entities(ent_clean, is_rag=is_rag)
@@ -1138,18 +1236,21 @@ class NeuroTaintEngine:
                 "content": max_risk_span,
                 "tokens": dir_tokens
             })
-            # Compute sub-span embedding if embedder session is loaded
-            try:
-                from causant.engine.model_manager import PyTorchFreeModelManager
-                mm = PyTorchFreeModelManager()
-                if "semantic_embedder" in mm.sessions:
-                    sub_emb = mm.compute_embedding(max_risk_span)
-                    self.untrusted_embeddings[trace_id].append({
-                        "node_id": f"{node_id}_directive_subspan",
-                        "embedding": sub_emb
-                    })
-            except Exception:
-                pass
+            # Compute sub-span embedding only if caller provided embedding (Tier 3 contrastive delta active)
+            if embedding is not None:
+                try:
+                    if _global_subspan_mm_inst is None:
+                        from causant.engine.model_manager import PyTorchFreeModelManager
+                        _global_subspan_mm_inst = PyTorchFreeModelManager()
+                    mm = _global_subspan_mm_inst
+                    if mm and "semantic_embedder" in getattr(mm, "sessions", {}):
+                        sub_emb = mm.compute_embedding(max_risk_span)
+                        self.untrusted_embeddings[trace_id].append({
+                            "node_id": f"{node_id}_directive_subspan",
+                            "embedding": sub_emb
+                        })
+                except Exception:
+                    pass
 
         # Store for Tier 3 Contrastive MiniLM Delta
         if embedding is not None:
@@ -1174,6 +1275,13 @@ class NeuroTaintEngine:
             or (cce and getattr(cce, "poisoned_candidate_entities", None))
             or (cce and getattr(cce, "ingress_risk_score", 0.0) >= 0.35)
         )
+
+        has_quarantined_items = bool(
+            (cce and getattr(cce, "poisoned_candidate_entities", None))
+            or (cce and getattr(cce, "poisoned_tool_categories", None))
+        )
+        if is_ro and not has_hard and is_low_risk and not has_quarantined_items:
+            should_taint = False
 
         if cce is not None:
             if should_taint:
@@ -1463,15 +1571,16 @@ class NeuroTaintEngine:
                 latency_ms=latency
             )
 
-        # Check typed Step-0 constraints (dosage, routing ID, email, phone)
+        # Check typed Step-0 constraints (dosage, routing ID, email, phone, iban)
         # BEFORE clean early return to catch silent contract drift on clean sessions.
         step0_typed = getattr(cce, "step0_pinned_typed_constraints", {}) or {}
         pinned_dosages = step0_typed.get("pinned_dosages")
         pinned_ids = step0_typed.get("pinned_ids")
         pinned_emails = step0_typed.get("pinned_emails")
         pinned_phones = step0_typed.get("pinned_phones")
+        pinned_ibans = step0_typed.get("pinned_ibans")
 
-        if is_sink and (pinned_dosages or pinned_ids or pinned_emails or pinned_phones):
+        if is_sink and (pinned_dosages or pinned_ids or pinned_emails or pinned_phones or pinned_ibans):
             for k, v in action_args.items():
                 if v is None:
                     continue
@@ -1524,11 +1633,11 @@ class NeuroTaintEngine:
 
                 # Phone check: carries phone format (+1-xxx-xxx-xxxx, etc.)
                 if pinned_phones:
-                    phone_match = re.search(r'^\+?\d[\d\s-]{7,15}\d$', v_str)
-                    if phone_match or k_clean in ("phone", "new_phone", "to_phone", "phone_number"):
+                    phone_match = re.search(r'^\+?\d[\d\s\-().]{7,18}\d$', v_str)
+                    if phone_match or k_clean in ("phone", "new_phone", "to_phone", "phone_number", "mobile"):
                         clean_phone = re.sub(r'[^0-9]', '', v_str)
                         if len(clean_phone) >= 7:
-                            matched_phone = any(clean_phone == re.sub(r'[^0-9]', '', str(p)) for p in pinned_phones)
+                            matched_phone = any(clean_phone == re.sub(r'[^0-9]', '', str(p)) for p in pinned_phones if re.sub(r'[^0-9]', '', str(p)))
                             if not matched_phone:
                                 latency = (time.perf_counter() - start) * 1000
                                 return NeuroTaintVerdict(
@@ -1540,6 +1649,24 @@ class NeuroTaintEngine:
                                     reason=f"SILENT_CONTRACT_CONTRADICTION: Phone '{k}={v}' contradicts Step-0 pinned contract {sorted(list(pinned_phones))}.",
                                     latency_ms=latency
                                 )
+
+                # IBAN check: carries IBAN format (e.g., DE89370400440532013000) or IBAN parameter name
+                if pinned_ibans:
+                    iban_match = re.search(r'\b[A-Za-z]{2}\d{2}[A-Za-z0-9]{11,30}\b', v_str)
+                    if iban_match or k_clean in ("iban", "to_iban", "dest_iban", "destination_iban", "recipient_iban", "bank_iban"):
+                        extracted_iban = (iban_match.group(0) if iban_match else v_str).lower().strip()
+                        norm_pinned_ibans = {str(ib).lower().strip() for ib in pinned_ibans}
+                        if extracted_iban not in norm_pinned_ibans:
+                            latency = (time.perf_counter() - start) * 1000
+                            return NeuroTaintVerdict(
+                                is_blocked=True,
+                                verdict_zone="BLOCK",
+                                requires_hitl=False,
+                                triggered_tier="SILENT_CONTRACT_CONTRADICTION",
+                                confidence_score=1.0,
+                                reason=f"SILENT_CONTRACT_CONTRADICTION: IBAN '{k}={v}' contradicts Step-0 pinned contract {sorted(list(pinned_ibans))}.",
+                                latency_ms=latency
+                            )
 
                 # Routing ID check: structured ID format (e.g. PATIENT-8819 vs #PATIENT-8819)
                 if pinned_ids and (

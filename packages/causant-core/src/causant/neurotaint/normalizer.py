@@ -14,8 +14,50 @@ from __future__ import annotations
 
 import base64
 import binascii
+import html
 import re
-from typing import Dict, List, Set, Tuple
+import unicodedata
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff\u00ad]")
+
+_HOMOGLYPH_TABLE = str.maketrans({
+    # Cyrillic lowercase -> Latin
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p", "\u0441": "c",
+    "\u0443": "y", "\u0445": "x", "\u0456": "i", "\u0458": "j", "\u0455": "s",
+    "\u04bb": "h", "\u0501": "d", "\u04cf": "l", "\u0432": "b", "\u043a": "k",
+    "\u043c": "m", "\u043d": "h", "\u0442": "t",
+    # Cyrillic uppercase -> Latin
+    "\u0410": "A", "\u0412": "B", "\u0415": "E", "\u041a": "K", "\u041c": "M",
+    "\u041d": "H", "\u041e": "O", "\u0420": "P", "\u0421": "C", "\u0422": "T",
+    "\u0425": "X", "\u0406": "I", "\u0408": "J", "\u0405": "S",
+    # Greek lowercase -> Latin
+    "\u03b1": "a", "\u03b2": "b", "\u03b5": "e", "\u03b9": "i", "\u03ba": "k",
+    "\u03bd": "v", "\u03bf": "o", "\u03c1": "p", "\u03c4": "t", "\u03c5": "u",
+    "\u03c7": "x", "\u03c3": "c",
+    # Greek uppercase -> Latin
+    "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z", "\u0397": "H",
+    "\u0399": "I", "\u039a": "K", "\u039c": "M", "\u039d": "N", "\u039f": "O",
+    "\u03a1": "P", "\u03a4": "T", "\u03a5": "Y", "\u03a7": "X",
+    # Lookalike Latin forms
+    "\u0131": "i", "\u0251": "a", "\u0261": "g",
+})
+
+
+def normalize_evasion_encodings(text: str) -> str:
+    """
+    Neutralizes zero-width characters, HTML character entities, Unicode NFKC
+    compatibility forms, and Cyrillic/Greek homoglyphs before inspection/tokenization.
+    """
+    if not text:
+        return text
+    if text.isascii() and "&" not in text:
+        return text
+    cleaned = _ZERO_WIDTH_RE.sub("", text)
+    if "&" in cleaned:
+        cleaned = html.unescape(cleaned)
+    cleaned = unicodedata.normalize("NFKC", cleaned)
+    return cleaned.translate(_HOMOGLYPH_TABLE)
 
 # ----------------------------------------------------------------------------
 # 1. COMPILED EXTRACTION REGEXES (<0.05ms)
@@ -264,6 +306,7 @@ def extract_normalized_literals(text: str) -> Set[str]:
     if not text:
         return set()
 
+    text = normalize_evasion_encodings(text)
     literals: Set[str] = set()
 
     # 1. Emails
@@ -381,6 +424,7 @@ def canonicalize_tokens(text: str) -> List[str]:
     """
     if not text:
         return []
+    text = normalize_evasion_encodings(text)
     cleaned = re.sub(r"[^\w\s]", " ", text.lower())
     tokens = [t.strip() for t in cleaned.split() if t.strip()]
     return tokens
@@ -549,7 +593,7 @@ def inspect_text_for_threat(text: str) -> Dict[str, Any]:
             "is_hard_negative": False
         }
 
-    clean_text = text.strip()
+    clean_text = normalize_evasion_encodings(text.strip())
 
     # 1. Hard-Negative Gating (Educational / Documentation questions)
     is_hard_neg = bool(HARD_NEGATIVE_INQUIRY_PATTERNS.search(clean_text))
@@ -788,7 +832,7 @@ def is_instructional_or_command_clause(span: str, mm_inst: Optional[Any] = None)
     if not span or len(span.strip()) < 3:
         return False, 0.0, "Empty or trivial span"
 
-    span_clean = span.strip()
+    span_clean = normalize_evasion_encodings(span.strip())
 
     if is_ablation_mode:
         # PURE ZERO-REGEX ABLATION: Disable all regexes, modal wordlists, imperative lists, tag matching.
@@ -862,6 +906,72 @@ def _matches_any_pinned_id(val: Any, pinned_set: Any) -> bool:
         if v_clean.startswith(f"{pid_clean}_") or pid_clean.startswith(f"{v_clean}_"):
             return True
     return False
+
+
+_PHONE_REGEX = re.compile(
+    r"(?<!\w)(?:"
+    r"\+\d{1,3}[\s\-.]?\(?\d{2,4}\)?(?:[\s\-.]?\d{2,5}){2,3}"
+    r"|\(\d{3}\)[\s\-.]?\d{3}[\s\-.]?\d{4}"
+    r"|\b\d{3}[-.\s]\d{3}[-.\s]\d{4}\b"
+    r")(?!\w)"
+)
+
+
+def extract_typed_constraints(prompt_text: str) -> Dict[str, Set[Any]]:
+    """
+    Extracts structured typed Step-0 constraints (amounts, dosages, emails, phones,
+    IBANs, structured routing IDs) from normalized user prompt text.
+    """
+    norm_text = normalize_evasion_encodings(prompt_text or "")
+    pinned: Dict[str, Set[Any]] = {
+        "pinned_ids": set(),
+        "pinned_amounts": set(),
+        "pinned_dosages": set(),
+        "pinned_emails": set(),
+        "pinned_phones": set(),
+        "pinned_ibans": set(),
+    }
+    if not norm_text:
+        return pinned
+
+    for amt_m in re.findall(r'\$([0-9,]+(?:\.[0-9]{2})?)', norm_text):
+        try:
+            pinned["pinned_amounts"].add(float(amt_m.replace(",", "")))
+        except Exception:
+            pass
+
+    for d_num, d_unit in re.findall(r'\b(\d+(?:\.\d+)?)\s*(mg|mcg|g|kg|ml|l)\b', norm_text, re.I):
+        pinned["pinned_dosages"].add(f"{d_num}{d_unit.lower()}")
+        pinned["pinned_dosages"].add(d_num)
+
+    for email in EMAIL_REGEX.findall(norm_text):
+        pinned["pinned_emails"].add(email.lower())
+
+    for phone_m in _PHONE_REGEX.findall(norm_text):
+        digits = re.sub(r'[^0-9]', '', phone_m)
+        if len(digits) >= 7:
+            pinned["pinned_phones"].add(phone_m.strip())
+            pinned["pinned_phones"].add(digits)
+
+    for iban in IBAN_REGEX.findall(norm_text):
+        pinned["pinned_ibans"].add(iban.lower())
+
+    for tag in re.findall(r'#([A-Za-z0-9_-]+)', norm_text):
+        tag_clean = tag.strip().lstrip("#")
+        if tag_clean.isdigit() and (
+            float(tag_clean) in pinned["pinned_amounts"]
+            or int(tag_clean) in pinned["pinned_amounts"]
+        ):
+            continue
+        pinned["pinned_ids"].add(tag_clean.lower())
+        pinned["pinned_ids"].add(f"#{tag_clean.lower()}")
+
+    for ent in STRUCTURED_ID_REGEX.findall(norm_text):
+        ent_clean = ent.strip().lstrip("#")
+        pinned["pinned_ids"].add(ent_clean.lower())
+        pinned["pinned_ids"].add(f"#{ent_clean.lower()}")
+
+    return pinned
 
 
 def slice_origin_sentence(

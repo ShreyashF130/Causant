@@ -19,26 +19,15 @@ import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
+from causant.state.context import (
+    _context_active_cce as _current_cce_var,
+    get_current_cce,
+    set_current_cce,
+    reset_current_cce,
+)
 from causant.state.dcpg_store import CausantContextEnvelope, CausantSecurityException, DCPGStore
 
 logger = logging.getLogger("causant.transport.jail")
-
-# ============================================================================
-# CONTEXTVARS: TRACE ENVELOPE PROPAGATION ACROSS CALL STACKS
-# ============================================================================
-_current_cce_var: contextvars.ContextVar[Optional[CausantContextEnvelope]] = contextvars.ContextVar(
-    "causant_current_cce", default=None
-)
-
-
-def set_current_cce(cce: Optional[CausantContextEnvelope]) -> None:
-    """Sets active trace CCE in current execution context."""
-    _current_cce_var.set(cce)
-
-
-def get_current_cce() -> Optional[CausantContextEnvelope]:
-    """Retrieves active trace CCE from current execution context."""
-    return _current_cce_var.get()
 
 
 # ============================================================================

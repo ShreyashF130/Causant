@@ -393,6 +393,27 @@ async def persist_telemetry_batch_to_supabase(
                             edges_to_insert
                         )
 
+                    # 3b. Persist Vector Chunk Provenance
+                    if chunks_to_insert:
+                        await conn.executemany(
+                            """
+                            INSERT INTO public.vector_chunk_provenance (
+                                provenance_id, workspace_id, source_node_id, chunk_hash,
+                                is_quarantined, cce_hex, origin_trust_tier,
+                                step0_pinned_entities, tainted_literals_matched, tier_triggered,
+                                quarantined_at
+                            )
+                            VALUES (
+                                $1::uuid, $2::uuid, $3::uuid, $4,
+                                $5, $6, $7,
+                                $8::jsonb, $9::jsonb, $10,
+                                CASE WHEN $5 THEN NOW() ELSE NULL END
+                            )
+                            ON CONFLICT (provenance_id) DO NOTHING
+                            """,
+                            chunks_to_insert
+                        )
+
                     # 4. Insert Audit Ledger records
                     if threats_to_dispatch:
                         for threat in threats_to_dispatch:
@@ -501,6 +522,33 @@ async def persist_telemetry_batch_to_supabase(
             # 3. Upsert edges
             if raw_edges:
                 await SUPABASE_REST_CLIENT.upsert_edges(raw_edges)
+
+            # 3b. Persist Vector Chunk Provenance via Supabase REST
+            if chunks_to_insert:
+                try:
+                    client = await SUPABASE_REST_CLIENT._get_client()
+                    chunk_rows = [
+                        {
+                            "provenance_id": str(c[0]),
+                            "workspace_id": str(c[1]),
+                            "source_node_id": str(c[2]),
+                            "chunk_hash": str(c[3]),
+                            "is_quarantined": bool(c[4]),
+                            "cce_hex": c[5],
+                            "origin_trust_tier": str(c[6]),
+                            "step0_pinned_entities": json.loads(c[7]) if isinstance(c[7], str) else (c[7] or []),
+                            "tainted_literals_matched": json.loads(c[8]) if isinstance(c[8], str) else (c[8] or []),
+                            "tier_triggered": c[9],
+                        }
+                        for c in chunks_to_insert
+                    ]
+                    await client.post(
+                        "/rest/v1/vector_chunk_provenance",
+                        json=chunk_rows,
+                        headers={"Prefer": "resolution=ignore-duplicates"},
+                    )
+                except Exception as chunk_ex:
+                    logger.warning(f"[Telemetry] vector_chunk_provenance REST fallback failed: {chunk_ex}")
 
             # 4. Upsert audit entries for threats
             if threats_to_dispatch:

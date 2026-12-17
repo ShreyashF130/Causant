@@ -95,6 +95,15 @@ def is_production_mode() -> bool:
     return env in ("production", "prod")
 
 
+def is_unauth_dev_mode() -> bool:
+    """Only true when CAUSANT_ENV=local_dev AND CAUSANT_ALLOW_UNAUTH_DEV=true explicitly."""
+    return (
+        not is_production_mode()
+        and os.getenv("CAUSANT_ENV", "").strip().lower() == "local_dev"
+        and os.getenv("CAUSANT_ALLOW_UNAUTH_DEV", "").strip().lower() == "true"
+    )
+
+
 def hash_api_key(raw_key: str) -> str:
     """One-way SHA-256 hashing prevents API key compromise on database leak."""
     return hashlib.sha256(raw_key.strip().encode("utf-8")).hexdigest()
@@ -193,10 +202,8 @@ async def verify_causant_api_key(
         api_key_cache.set(key_hash, workspace_id, plan_type)
         return workspace_id, plan_type
 
-    # 3. Only the specific legacy development test key falls back to dev workspace
-    is_prod = is_production_mode()
-    is_dev = (not is_prod) and getattr(settings, "CAUSANT_DEPLOYMENT_MODE", "HYBRID_DEV") == "HYBRID_DEV"
-    if is_dev and clean_key == "cau_test_uys3qV_HVuYQhAc8h2cB3fu7YFruoNALGjhunx2yuZs":
+    # 3. Only the specific legacy development test key falls back in explicit local_dev unauth mode
+    if is_unauth_dev_mode() and clean_key == "cau_test_uys3qV_HVuYQhAc8h2cB3fu7YFruoNALGjhunx2yuZs":
         api_key_cache.set(key_hash, DEFAULT_DEV_WORKSPACE_ID, "pro")
         return DEFAULT_DEV_WORKSPACE_ID, "pro"
 
@@ -236,9 +243,7 @@ async def verify_supabase_jwt(
     if not token and request is not None:
         token = request.query_params.get("token")
 
-    # In HYBRID_DEV mode (only in non-production), allow seamless access for dev dashboard
-    is_prod = is_production_mode()
-    is_hybrid_dev = (not is_prod) and os.getenv("CAUSANT_DEPLOYMENT_MODE", "HYBRID_DEV") == "HYBRID_DEV"
+    is_hybrid_dev = is_unauth_dev_mode()
     req_path = request.url.path if request is not None else ""
     is_dashboard_route = any(p in req_path for p in (
         "/v1/forensics", "/v1/telemetry", "/v1/analytics", "/v1/organization",
@@ -307,12 +312,13 @@ async def require_workspace_access(
     Supports both Machine-to-Cloud SDK API Keys (X-API-Key / X-Causant-Api-Key)
     and User Dashboard JWT Bearer tokens.
     """
+    is_hybrid_dev = is_unauth_dev_mode()
     if str(workspace_id).lower() in ("all", "*", "global"):
+        if not is_hybrid_dev:
+            await verify_supabase_jwt(request)
         return "all"
 
     ws_uuid = _safe_uuid_str(workspace_id)
-    is_prod = is_production_mode()
-    is_hybrid_dev = (not is_prod) and os.getenv("CAUSANT_DEPLOYMENT_MODE", "HYBRID_DEV") == "HYBRID_DEV"
 
     if not ws_uuid:
         if is_hybrid_dev:

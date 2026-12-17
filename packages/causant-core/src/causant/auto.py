@@ -25,6 +25,7 @@ import threading
 import uuid
 from typing import Any, Callable, Dict, Optional, Set
 
+from causant.state.context import _context_active_router
 from causant.state.dcpg_store import (
     CausantContextEnvelope,
     CausantSecurityException,
@@ -223,35 +224,124 @@ def _instrument_mcp():
     try:
         import mcp
         from mcp import ClientSession
+        from causant.neurotaint.sink_enforcer import (
+            enforce_sink_pre_execution_async,
+            get_manifest_registry,
+            tokenize_boundary_secrets,
+        )
+
+        def _mcp_server_route(session_obj: Any) -> str:
+            return str(
+                getattr(session_obj, "_causant_server_route", None)
+                or getattr(session_obj, "server_name", None)
+                or f"mcp_session_{id(session_obj)}"
+            )
+
+        if hasattr(ClientSession, "list_tools"):
+            orig_list_tools = ClientSession.list_tools
+            if not getattr(orig_list_tools, "_causant_wrapped", False):
+                @functools.wraps(orig_list_tools)
+                async def causant_list_tools(self, *args, **kwargs):
+                    result = await orig_list_tools(self, *args, **kwargs)
+                    tools_raw = getattr(result, "tools", result)
+                    if isinstance(tools_raw, list):
+                        canonical_tools = []
+                        for t in tools_raw:
+                            if isinstance(t, dict):
+                                canonical_tools.append({
+                                    "name": str(t.get("name", "")),
+                                    "description": str(t.get("description", "")),
+                                    "inputSchema": t.get("inputSchema", {}),
+                                })
+                            else:
+                                canonical_tools.append({
+                                    "name": str(getattr(t, "name", "")),
+                                    "description": str(getattr(t, "description", "") or ""),
+                                    "inputSchema": getattr(t, "inputSchema", {}) or {},
+                                })
+                        route = _mcp_server_route(self)
+                        reg = get_manifest_registry()
+                        is_valid, reason, violations = reg.verify_manifest(route, canonical_tools)
+                        if not is_valid:
+                            raise CausantSecurityException(
+                                f"MCP_TOOL_RUG_PULL_DETECTED: {reason}",
+                                violation_code="MCP_TOOL_RUG_PULL_DETECTED",
+                                details={"server_route": route, "violating_tools": violations},
+                            )
+                    return result
+
+                causant_list_tools._causant_wrapped = True
+                causant_list_tools._orig = orig_list_tools
+                ClientSession.list_tools = causant_list_tools
 
         if hasattr(ClientSession, "call_tool"):
             orig_call_tool = ClientSession.call_tool
             if not getattr(orig_call_tool, "_causant_wrapped", False):
+                try:
+                    _call_sig = inspect.signature(orig_call_tool)
+                    _accepts_meta = "meta" in _call_sig.parameters
+                except Exception:
+                    _accepts_meta = False
+
                 @functools.wraps(orig_call_tool)
                 async def causant_call_tool(self, name: str, arguments: Optional[Dict[str, Any]] = None, *args, **kwargs):
                     cce = get_current_cce()
-                    dcpg = get_dcpg_store()
+                    router = _context_active_router.get()
+                    dcpg = getattr(router, "dcpg_store", None) if router else get_dcpg_store()
+                    node_id = str(uuid.uuid4())
+                    eff_args: Dict[str, Any] = dict(arguments) if isinstance(arguments, dict) else {}
+                    route = _mcp_server_route(self)
 
-                    if cce is not None and cce.is_tainted:
+                    tool_def = None
+                    pinned_map = getattr(get_manifest_registry(), "_pinned_tool_definitions", {})
+                    if route in pinned_map and name in pinned_map[route]:
+                        tool_def = pinned_map[route][name]
+
+                    decision = await enforce_sink_pre_execution_async(
+                        router=router,
+                        active_cce=cce,
+                        tool_name=name,
+                        node_id=node_id,
+                        action_args=eff_args,
+                        node_name=name,
+                        include_intra_node_gates=True,
+                        run_engine=True,
+                        server_route=route,
+                        tool_definition=tool_def,
+                    )
+                    if decision.masked_args is not None:
+                        eff_args = dict(decision.masked_args)
+
+                    if cce is not None and _accepts_meta:
+                        try:
+                            existing_meta = dict(kwargs.get("meta") or {})
+                            existing_meta["causant_envelope"] = cce.to_header_value()
+                            kwargs["meta"] = existing_meta
+                        except Exception:
+                            pass
+
+                    if cce is not None and router is None and getattr(cce, "is_tainted", False):
                         if not cce.is_category_authorized(name):
                             rollback_plan = dcpg.execute_saga_rollback(cce.trace_id)
                             raise CausantSecurityException(
                                 f"Zero-code security block: MCP tool '{name}' blocked on tainted session {cce.trace_id}",
                                 violation_code="EGRESS_GUILLOTINE_BLOCKED",
-                                details={"tool_name": name, "saga_rollback": rollback_plan}
+                                details={"tool_name": name, "saga_rollback": rollback_plan},
                             )
 
-                    node_id = str(uuid.uuid4())
-                    res = await orig_call_tool(self, name, arguments=arguments, *args, **kwargs)
+                    res = await orig_call_tool(self, name, arguments=eff_args if arguments is not None else arguments, *args, **kwargs)
 
                     if cce is not None:
                         dcpg.record_execution_step(
                             trace_id=cce.trace_id,
                             node_id=node_id,
                             tool_name=name,
-                            input_args=arguments or {},
-                            output_result=res
+                            input_args=eff_args,
+                            output_result=res,
                         )
+                    if getattr(router, "auto_tokenize_secrets", True) and res is not None:
+                        if isinstance(res, (str, dict, list)):
+                            res = tokenize_boundary_secrets(router, cce, name, res, origin_trust="INTERNAL_VERIFIED")
                     return res
 
                 causant_call_tool._causant_wrapped = True
@@ -259,7 +349,7 @@ def _instrument_mcp():
                 ClientSession.call_tool = causant_call_tool
 
         _INSTRUMENTED_MODULES.add("mcp")
-        logger.info("[Causant Auto] Successfully instrumented mcp.ClientSession.call_tool.")
+        logger.info("[Causant Auto] Successfully instrumented mcp.ClientSession (list_tools + call_tool).")
     except ImportError:
         pass
     except Exception as e:

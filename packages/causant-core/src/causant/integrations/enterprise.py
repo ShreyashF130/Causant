@@ -42,9 +42,20 @@ def inject_opentelemetry_attributes(
     latency_ms: float = 0.0,
     threat_graph_url: Optional[str] = None,
     node_name: Optional[str] = None,
+    *,
+    operation_name: str = "invoke_agent",
+    agent_name: Optional[str] = None,
+    invocation_root: Optional[str] = None,
+    data_source_id: Optional[str] = None,
+    input_tokens: Optional[int] = None,
+    output_tokens: Optional[int] = None,
+    policy_action: Optional[str] = None,
+    owasp_asi: Optional[List[str]] = None,
+    root_cause_node: Optional[str] = None,
 ) -> bool:
     """
-    Injects Causant security span attributes into the active OpenTelemetry span.
+    Injects Causant security attributes + Dec-2026 OpenTelemetry GenAI semantic
+    convention attributes into the active OpenTelemetry span.
     Safe to call in any environment; gracefully no-ops if OTel is not configured or not active.
     """
     if not _HAS_OTEL or otel_trace is None:
@@ -55,19 +66,39 @@ def inject_opentelemetry_attributes(
         if not current_span or not current_span.is_recording():
             return False
 
+        # Causant security & provenance attributes
         current_span.set_attribute("causant.session_id", trace_id)
         current_span.set_attribute("causant.verdict", verdict)
+        current_span.set_attribute("causant.policy.action", policy_action or verdict)
         current_span.set_attribute("causant.violation_code", violation_code or "")
         current_span.set_attribute("causant.taint_status", taint_status or verdict)
         current_span.set_attribute("causant.why_stopped", why_stopped or "")
         current_span.set_attribute("causant.saga_rolled_back", saga_rolled_back)
         current_span.set_attribute("causant.latency_ms", round(latency_ms, 2))
+        if owasp_asi:
+            current_span.set_attribute("causant.owasp.asi", ",".join(owasp_asi))
+        if root_cause_node:
+            current_span.set_attribute("causant.provenance.root_cause_node", root_cause_node)
         if threat_graph_url:
             current_span.set_attribute("causant.threat_graph_url", threat_graph_url)
         if node_name:
             current_span.set_attribute("causant.enforcing_node", node_name)
 
-        if verdict == "BLOCKED" and OTelStatusCode is not None:
+        # Dec-2026 OpenTelemetry GenAI Semantic Conventions
+        current_span.set_attribute("gen_ai.operation.name", operation_name)
+        current_span.set_attribute("gen_ai.conversation.id", trace_id)
+        if agent_name or node_name:
+            current_span.set_attribute("gen_ai.agent.name", agent_name or node_name or "")
+        if invocation_root:
+            current_span.set_attribute("gen_ai.agent.invocation.root", invocation_root)
+        if data_source_id:
+            current_span.set_attribute("gen_ai.data_source.id", data_source_id)
+        if input_tokens is not None:
+            current_span.set_attribute("gen_ai.usage.input_tokens", int(input_tokens))
+        if output_tokens is not None:
+            current_span.set_attribute("gen_ai.usage.output_tokens", int(output_tokens))
+
+        if verdict in ("BLOCKED", "DENY") and OTelStatusCode is not None:
             current_span.set_status(OTelStatusCode.ERROR, description=f"Causant Policy Block: {violation_code}")
 
         return True

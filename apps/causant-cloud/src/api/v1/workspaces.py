@@ -17,6 +17,8 @@ from fastapi import APIRouter, Depends, HTTPException, Header, Request, status
 
 from src.core.security import (
     verify_supabase_jwt,
+    require_workspace_access,
+    is_unauth_dev_mode,
     api_key_cache,
     DEFAULT_DEV_USER_ID,
     DEFAULT_DEV_WORKSPACE_ID
@@ -84,7 +86,8 @@ async def _execute_sql(query: str, *args) -> List[Dict[str, Any]]:
 @router.post("/bootstrap")
 async def bootstrap_workspace(
     req: WorkspaceBootstrapRequest,
-    request: Request
+    request: Request,
+    user_id: str = Depends(verify_supabase_jwt),
 ):
     """
     Atomically provisions or resolves an Organization, Owner membership, and default Workspace.
@@ -94,7 +97,7 @@ async def bootstrap_workspace(
     org_name = req.org_name or (org_slug.replace("-", " ").title())
     ws_slug = generate_slug(req.workspace_slug or "prod")
     ws_name = req.workspace_name or "Production Environment"
-    u_id = req.user_id or DEFAULT_DEV_USER_ID
+    u_id = user_id if not is_unauth_dev_mode() else (req.user_id or user_id or DEFAULT_DEV_USER_ID)
 
     # 1. Query existing Org by slug
     client = await SUPABASE_REST_CLIENT._get_client()
@@ -186,7 +189,8 @@ async def bootstrap_workspace(
 @router.post("")
 async def create_new_workspace(
     req: CreateWorkspaceRequest,
-    request: Request
+    request: Request,
+    caller_user_id: str = Depends(verify_supabase_jwt),
 ):
     """
     Creates an additional workspace inside the user's organization (e.g. 'staging', 'dev').
@@ -202,6 +206,10 @@ async def create_new_workspace(
         raise HTTPException(status_code=404, detail=f"Organization '{org_slug}' not found.")
     
     org_id = org_res.json()[0]["org_id"]
+    if not is_unauth_dev_mode():
+        mem_res = await client.get(f"/rest/v1/organization_members?org_id=eq.{org_id}&user_id=eq.{caller_user_id}&limit=1")
+        if mem_res.status_code != 200 or not mem_res.json():
+            raise HTTPException(status_code=403, detail="Unauthorized to create workspace in this organization.")
 
     # Check if workspace already exists in this org
     check_ws = await client.get(f"/rest/v1/workspaces?org_id=eq.{org_id}&slug=eq.{ws_slug}&limit=1")
@@ -248,7 +256,8 @@ async def list_workspaces(
     org_slug: Optional[str] = None,
     user_email: Optional[str] = None,
     user_id: Optional[str] = None,
-    request: Request = None
+    request: Request = None,
+    caller_user_id: str = Depends(verify_supabase_jwt),
 ):
     """
     Returns only workspaces belonging to the specified org_slug or user.
@@ -271,6 +280,10 @@ async def list_workspaces(
         return {"workspaces": [], "count": 0, "org_slug": clean_org_slug}
 
     org_id = org_res.json()[0]["org_id"]
+    if not is_unauth_dev_mode():
+        mem_res = await client.get(f"/rest/v1/organization_members?org_id=eq.{org_id}&user_id=eq.{caller_user_id}&limit=1")
+        if mem_res.status_code != 200 or not mem_res.json():
+            raise HTTPException(status_code=403, detail="Unauthorized for this organization.")
 
     # 2. Fetch only workspaces for this org
     ws_res = await client.get(f"/rest/v1/workspaces?org_id=eq.{org_id}&order=created_at.asc")
@@ -304,14 +317,16 @@ async def list_workspaces(
 async def create_workspace_api_key(
     workspace_id: str,
     req: CreateApiKeyRequest,
-    request: Request
+    request: Request,
+    caller_user_id: str = Depends(verify_supabase_jwt),
+    verified_ws: str = Depends(require_workspace_access),
 ):
     """
     Generates a cryptographic API key bound to this workspace.
     Supports 'prod' ('csnt_live_...') and 'test' ('csnt_test_...').
     Persists in public.api_keys and populates fast-path in-memory security cache.
     """
-    ws_uuid = _safe_uuid(workspace_id, default_on_fail=False)
+    ws_uuid = _safe_uuid(verified_ws, default_on_fail=False)
     if not ws_uuid:
         raise HTTPException(status_code=400, detail="Invalid workspace UUID.")
 
@@ -401,10 +416,11 @@ async def create_workspace_api_key(
 @router.get("/{workspace_id}/api-keys")
 async def list_workspace_api_keys(
     workspace_id: str,
-    request: Request
+    request: Request,
+    verified_ws: str = Depends(require_workspace_access),
 ):
     """Lists all active and revoked API keys for the specified workspace."""
-    ws_uuid = _safe_uuid(workspace_id, default_on_fail=False)
+    ws_uuid = _safe_uuid(verified_ws, default_on_fail=False)
     if not ws_uuid:
         return {"keys": []}
 
@@ -461,10 +477,11 @@ async def list_workspace_api_keys(
 async def revoke_workspace_api_key(
     workspace_id: str,
     key_id: str,
-    request: Request
+    request: Request,
+    verified_ws: str = Depends(require_workspace_access),
 ):
     """Revokes an API key immediately and evicts it from the security cache."""
-    ws_uuid = _safe_uuid(workspace_id, default_on_fail=False)
+    ws_uuid = _safe_uuid(verified_ws, default_on_fail=False)
     client = await SUPABASE_REST_CLIENT._get_client()
 
     # Find key_hash to evict cache
@@ -619,21 +636,32 @@ async def save_workspace_integrations(workspace_id: str, data: Dict[str, Any]) -
 
 
 @router.get("/{workspace_id}/integrations")
-async def get_integrations_endpoint(workspace_id: str):
+async def get_integrations_endpoint(
+    workspace_id: str,
+    verified_ws: str = Depends(require_workspace_access),
+):
     """Retrieves enterprise integration settings for the specified workspace."""
-    cfg = await get_workspace_integrations(workspace_id)
+    cfg = await get_workspace_integrations(verified_ws)
     return cfg
 
 
 @router.post("/{workspace_id}/integrations")
-async def save_integrations_endpoint(workspace_id: str, req: WorkspaceIntegrationsSchema):
+async def save_integrations_endpoint(
+    workspace_id: str,
+    req: WorkspaceIntegrationsSchema,
+    verified_ws: str = Depends(require_workspace_access),
+):
     """Persists enterprise Slack Webhook, Custom Webhook, and Datadog settings."""
-    saved = await save_workspace_integrations(workspace_id, req.model_dump())
+    saved = await save_workspace_integrations(verified_ws, req.model_dump())
     return {"ok": True, "integrations": saved}
 
 
 @router.post("/{workspace_id}/integrations/test")
-async def test_integrations_endpoint(workspace_id: str, req: TestIntegrationRequest):
+async def test_integrations_endpoint(
+    workspace_id: str,
+    req: TestIntegrationRequest,
+    verified_ws: str = Depends(require_workspace_access),
+):
     """
     Sends a live Test Security Alert Card to the configured slack_webhook_url and/or custom_webhook_url.
     Returns exact delivery status, HTTP response code, and visual Block Kit card JSON payload.
