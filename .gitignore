@@ -53,3 +53,9 @@ __pycache__
 .pytest_cache
 
 tests
+
+query_supabase_audit.py
+build_external_benchmark.py
+SUPABASE_V2_MIGRATION.sql
+CAUSANT_V2_MIGRATION_MAP.md
+ARCHITECTURE_AUDIT.md
