@@ -59,3 +59,6 @@ SUPABASE_V2_MIGRATION.sql
 CAUSANT_V2_MIGRATION_MAP.md
 ARCHITECTURE_AUDIT.md
 results
+CAUSANT_COMPLETE_INVENTORY.md
+verify_live_fullstack_e2e.py
+migrations
