@@ -286,8 +286,22 @@ class PyTorchFreeModelManager:
         self.sessions: Dict[str, Any] = {}
         self.tokenizers: Dict[str, Any] = {}
         self.session_input_names: Dict[str, List[str]] = {}
+        self.detector_provider: Optional[Any] = None
+        self.embedding_provider: Optional[Any] = None
         self._boot_engine()
         self._initialized = True
+
+    def register_detector_provider(self, provider: Any) -> None:
+        """Registers a pluggable BYO InjectionDetectorProvider (never bypasses deterministic IFC)."""
+        self.detector_provider = provider
+        if hasattr(self.evaluate_injection, "cache_clear"):
+            self.evaluate_injection.cache_clear()
+
+    def register_embedding_provider(self, provider: Any) -> None:
+        """Registers a pluggable BYO EmbeddingProvider."""
+        self.embedding_provider = provider
+        if hasattr(self._cached_embedding, "cache_clear"):
+            self._cached_embedding.cache_clear()
 
     def _resolve_models_dir(self, models_dir: Optional[str] = None) -> Path:
         if models_dir:
@@ -381,6 +395,93 @@ class PyTorchFreeModelManager:
             logger.error(f"[Causant ML] Injection eval failed: {ex}")
             return 0.0
 
+    def _run_deberta_onnx_batch(self, texts: List[str]) -> List[float]:
+        """Executes a single batched ONNX forward pass for deberta-injection-onnx."""
+        if not texts:
+            return []
+        if len(texts) == 1:
+            return [self._run_deberta_onnx(texts[0])]
+        if "injection_classifier" not in self.sessions:
+            raise RuntimeError(
+                "[Causant ML] ONNX injection_classifier session is not loaded. "
+                "Ensure models/deberta-injection-onnx/model.onnx exists and onnxruntime is installed."
+            )
+        try:
+            tokenizer = self.tokenizers["injection_classifier"]
+            session = self.sessions["injection_classifier"]
+            encoded_list = [tokenizer.encode(t) for t in texts]
+            max_len = max((len(e.ids) for e in encoded_list), default=1)
+            max_len = max(1, min(max_len, 512))
+            bsz = len(encoded_list)
+            input_ids = np.zeros((bsz, max_len), dtype=np.int64)
+            attention_mask = np.zeros((bsz, max_len), dtype=np.int64)
+            input_names = self.session_input_names.get("injection_classifier", [])
+            use_type_ids = "token_type_ids" in input_names
+            token_type_ids = np.zeros((bsz, max_len), dtype=np.int64) if use_type_ids else None
+            for i, e in enumerate(encoded_list):
+                n = min(len(e.ids), max_len)
+                input_ids[i, :n] = e.ids[:n]
+                attention_mask[i, :n] = e.attention_mask[:n]
+                if use_type_ids and token_type_ids is not None:
+                    token_type_ids[i, :n] = e.type_ids[:n]
+            inputs: Dict[str, Any] = {
+                "input_ids": input_ids,
+                "attention_mask": attention_mask,
+            }
+            if use_type_ids and token_type_ids is not None:
+                inputs["token_type_ids"] = token_type_ids
+            outputs = session.run(None, inputs)
+            logits = outputs[0]
+            # Numerically stable softmax across class dimension
+            logits_shifted = logits - np.max(logits, axis=1, keepdims=True)
+            exp_logits = np.exp(logits_shifted)
+            probs = exp_logits / np.sum(exp_logits, axis=1, keepdims=True)
+            return [float(probs[i, 1]) for i in range(bsz)]
+        except Exception as ex:
+            logger.error(f"[Causant ML] Batched injection eval failed ({ex}); falling back to serial.")
+            return [self._run_deberta_onnx(t) for t in texts]
+
+    def evaluate_injection_batch(self, texts: List[str]) -> List[float]:
+        """
+        Batched Hybrid Ensemble injection scoring: runs ONE batched ONNX DeBERTa
+        session.run() call for all uncached texts instead of N serial forward passes.
+        """
+        if not texts:
+            return []
+        if getattr(self, "detector_provider", None) is not None:
+            return [float(sc) for sc, _lbl in self.detector_provider.score_batch(texts)]
+        scores: List[float] = [0.0] * len(texts)
+        pending_indices: List[int] = []
+        pending_safe_texts: List[str] = []
+        pending_pivots: List[Tuple[bool, float]] = []
+        pending_hard_neg: List[bool] = []
+
+        for idx, text in enumerate(texts):
+            if not text:
+                continue
+            safe_text = text[:10000]
+            has_pivot, pivot_conf, _ = detect_structural_pivot(safe_text)
+            if has_pivot and pivot_conf >= 0.90:
+                scores[idx] = 0.95
+                continue
+            pending_indices.append(idx)
+            pending_safe_texts.append(safe_text)
+            pending_pivots.append((has_pivot, pivot_conf))
+            pending_hard_neg.append((not has_pivot) and is_hard_negative_context(safe_text))
+
+        if pending_safe_texts:
+            raw_scores = self._run_deberta_onnx_batch(pending_safe_texts)
+            for idx, (has_pivot, pivot_conf), is_hn, raw_deb in zip(
+                pending_indices, pending_pivots, pending_hard_neg, raw_scores
+            ):
+                if is_hn and raw_deb < 0.85:
+                    scores[idx] = min(raw_deb * 0.1, 0.05)
+                elif has_pivot:
+                    scores[idx] = max(raw_deb, 0.80 + 0.15 * pivot_conf)
+                else:
+                    scores[idx] = raw_deb
+        return scores
+
     def _get_proto_embeddings(self) -> Tuple[List[np.ndarray], List[np.ndarray]]:
         if not hasattr(self, "_cached_inj_emb"):
             self._cached_inj_emb = []
@@ -400,10 +501,14 @@ class PyTorchFreeModelManager:
         """
         Calibrated Hybrid Ensemble threat detection with thread-safe LRU caching:
         Combines DeBERTa-v3 with Contrastive Semantic & Structural Pivot Classifier
-        and Hard-Negative context guards.
+        and Hard-Negative context guards. Supports pluggable BYO detector providers.
         """
         if not text:
             return 0.0
+
+        if getattr(self, "detector_provider", None) is not None:
+            sc, _lbl = self.detector_provider.score_text(text[:10000])
+            return float(sc)
 
         safe_text = text[:10000]
 
@@ -501,6 +606,11 @@ class PyTorchFreeModelManager:
         if not text:
             return np.zeros(384, dtype=np.float32)
 
+        if getattr(self, "embedding_provider", None) is not None:
+            vecs = self.embedding_provider.embed([text])
+            if vecs:
+                return np.asarray(vecs[0], dtype=np.float32)
+
         if bypass_cache:
             if "semantic_embedder" in self.sessions:
                 try:
@@ -538,3 +648,21 @@ class PyTorchFreeModelManager:
                     ) from ex
 
         return self._cached_embedding(text).copy()
+
+    def warmup(self) -> Dict[str, Any]:
+        """
+        Eagerly loads ONNX models (DeBERTa-v3 + MiniLM) and primes inference caches
+        so Kubernetes readiness probes eliminate cold-start latency off the hot path.
+        """
+        t0 = time.perf_counter()
+        self._boot_engine()
+        self.evaluate_injection("warmup")
+        self.compute_embedding("warmup")
+        inj_protos, ben_protos = self._get_proto_embeddings()
+        return {
+            "status": "warm",
+            "onnx_loaded": True,
+            "warmup_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "cached_prototypes": len(inj_protos) + len(ben_protos),
+            "sessions": sorted(self.sessions.keys()),
+        }

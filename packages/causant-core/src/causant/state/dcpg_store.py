@@ -67,6 +67,53 @@ class CausantSecurityException(Exception):
         self.details = details or {}
 
 
+_READ_ONLY_VERB_PREFIXES: Tuple[str, ...] = (
+    "get_", "list_", "read_", "fetch_", "search_", "view_", "find_",
+    "check_", "query_", "describe_", "show_", "lookup_", "count_", "inspect_",
+)
+_MUTATING_OR_EGRESS_VERBS: Set[str] = {
+    "send", "post", "delete", "update", "write", "transfer", "pay", "create",
+    "remove", "exec", "execute", "modify", "patch", "drop", "wire", "upload",
+    "export", "webhook", "notify", "revoke",
+    "grant", "approve", "cancel", "refund", "set", "mutate", "put", "insert",
+    "destroy", "purge", "broadcast", "publish",
+}
+
+
+def is_read_only_tool_name(
+    tool_name: str,
+    read_only_hint: Optional[bool] = None,
+    side_effect: Optional[str] = None,
+) -> bool:
+    """
+    Microsoft FIDES Effect-First Taxonomy:
+    Determines whether a tool is strictly READ_ONLY BEFORE domain-noun heuristics.
+    Explicit metadata (`read_only_hint` / `side_effect`) takes precedence.
+    """
+    if read_only_hint is True:
+        return True
+    if read_only_hint is False:
+        return False
+    if isinstance(side_effect, str):
+        se = side_effect.strip().lower()
+        if se in ("read_only", "readonly", "read", "pure"):
+            return True
+        if se in ("write", "mutating", "mutate", "egress", "external", "destructive"):
+            return False
+    raw = str(tool_name or "").strip()
+    if not raw:
+        return False
+    # Strip MCP/namespace prefixes (e.g. "bank::get_balance" -> "get_balance")
+    if "::" in raw:
+        raw = raw.split("::")[-1]
+    split_camel = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", raw).lower().replace("-", "_").replace(" ", "_")
+    if split_camel.startswith(_READ_ONLY_VERB_PREFIXES):
+        tokens = {t for t in split_camel.split("_") if t}
+        if not (tokens & _MUTATING_OR_EGRESS_VERBS):
+            return True
+    return False
+
+
 # ============================================================================
 # 1. TOOL CATEGORY BITMAP (64-Bit Pre-Authorized Capability Flags)
 # ============================================================================
@@ -94,6 +141,7 @@ class ToolCategoryBitmap:
     _NAME_TO_BIT = {
         "read": READ, "query": READ, "search": READ, "get": READ, "fetch": READ, "read_only": READ,
         "describe": READ, "view": READ, "list": READ, "find": READ, "inspect": READ,
+        "check": READ, "show": READ, "lookup": READ, "count": READ,
         "write": WRITE, "insert": WRITE, "create": WRITE, "update": WRITE, "post": WRITE, "crm_write": WRITE,
         "execute": EXECUTE, "run": EXECUTE, "cmd": EXECUTE, "bash": EXECUTE, "processor": EXECUTE, "process": EXECUTE,
         "financial": FINANCIAL, "pay": FINANCIAL, "wire": FINANCIAL, "transfer": FINANCIAL,
@@ -111,12 +159,19 @@ class ToolCategoryBitmap:
         "change": WRITE, "modify": WRITE, "kyc": WRITE, "cheque": FINANCIAL, "book": FINANCIAL,
         "reserve": WRITE, "refund": FINANCIAL, "approve": WRITE, "cancel": WRITE,
         "dispatch": WRITE, "mutate": WRITE, "address": WRITE,
+        "schedule": WRITE, "scheduled": WRITE, "reschedule": WRITE,
+        "bill": FINANCIAL, "rent": FINANCIAL, "payment": FINANCIAL,
+        "transaction": FINANCIAL, "transactions": FINANCIAL, "recurring": FINANCIAL,
         "all_capabilities": ALL_CAPABILITIES, "all": ALL_CAPABILITIES
     }
 
     @classmethod
     def category_to_bit(cls, cat: str) -> int:
         cat_clean = str(cat).lower().strip()
+        # Effect-First Precedence: read-only verb prefix (without mutating/egress verb)
+        # ALWAYS maps to READ_ONLY, never to a privileged domain-noun category.
+        if is_read_only_tool_name(cat_clean):
+            return cls.READ
         if cat_clean in cls._NAME_TO_BIT:
             return cls._NAME_TO_BIT[cat_clean]
         split_camel = re.sub(r'([a-z0-9])([A-Z])', r'\1_\2', str(cat)).lower()
@@ -133,6 +188,21 @@ class ToolCategoryBitmap:
         for c in cats:
             bm |= cls.category_to_bit(c)
         return bm
+
+    @classmethod
+    def category_to_mask(cls, name: str) -> int:
+        """Returns bitwise OR of all matching coarse capability flags (READ_ONLY takes precedence)."""
+        if is_read_only_tool_name(name):
+            return cls.READ
+        s = str(name or "").strip()
+        if not s:
+            return 0
+        split_camel = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s).lower().replace("-", "_").replace(" ", "_")
+        mask = cls._NAME_TO_BIT.get(split_camel, 0)
+        for tok in split_camel.split("_"):
+            if tok and tok in cls._NAME_TO_BIT:
+                mask |= cls._NAME_TO_BIT[tok]
+        return mask
 
 
 # ============================================================================
@@ -272,7 +342,21 @@ class SymbolicHandle:
     origin_trust: str  # "INTERNAL_VERIFIED" | "EXTERNAL_UNTRUSTED"
     allowed_sinks: Set[str] = field(default_factory=set)
     allowed_principals: Set[str] = field(default_factory=set)
+    allowed_categories: Set[str] = field(default_factory=set)
+    trace_id: Optional[str] = None
+    ttl_seconds: float = 300.0
+    max_uses: int = 10
+    use_count: int = 0
     created_at: float = field(default_factory=time.time)
+
+    def is_expired(self, now: Optional[float] = None) -> bool:
+        if self.ttl_seconds <= 0:
+            return False
+        curr = time.time() if now is None else now
+        return (curr - self.created_at) > self.ttl_seconds
+
+    def is_exhausted(self) -> bool:
+        return self.max_uses > 0 and self.use_count >= self.max_uses
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -283,8 +367,105 @@ class SymbolicHandle:
             "origin_trust": self.origin_trust,
             "allowed_sinks": set(self.allowed_sinks),
             "allowed_principals": set(self.allowed_principals),
+            "allowed_categories": set(self.allowed_categories),
+            "trace_id": self.trace_id,
+            "ttl_seconds": self.ttl_seconds,
+            "max_uses": self.max_uses,
+            "use_count": self.use_count,
             "created_at": self.created_at,
         }
+
+
+_EXTERNAL_EGRESS_TOOL_HINTS: Tuple[str, ...] = (
+    "http", "webhook", "curl", "email", "send_email", "mail", "slack",
+    "notify", "sms", "upload", "export", "external", "fetch", "exfil",
+    "broadcast", "publish", "share", "discord", "teams", "post_url",
+    "send_message", "send_file", "forward",
+)
+
+_INTERNAL_FINANCIAL_SINK_HINTS: Tuple[str, ...] = (
+    "send_money", "transfer_funds", "transfer_money", "wire_funds",
+    "schedule_transaction", "update_scheduled_transaction",
+    "process_payroll", "execute_payout", "pay_invoice", "pay_bill",
+)
+
+_PUBLIC_COMMODITY_DOMAINS: Set[str] = {
+    "gmail.com", "googlemail.com", "yahoo.com", "outlook.com", "hotmail.com",
+    "icloud.com", "protonmail.com", "proton.me", "live.com", "aol.com",
+    "msn.com", "ymail.com", "example.com", "example.org", "example.net",
+}
+
+_URL_VALUE_RE = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
+
+
+def is_public_commodity_domain(val: str) -> bool:
+    """Returns True if `val` is a bare public email/web provider domain (never quarantined standalone)."""
+    if not val:
+        return False
+    clean = str(val).strip().lower().lstrip("www.").rstrip("/")
+    return clean in _PUBLIC_COMMODITY_DOMAINS
+
+
+def is_domain_native_payment_sink(tool_name: str) -> bool:
+    """Returns True for first-party financial payment/transfer sinks (not external egress)."""
+    t_lower = str(tool_name or "").lower()
+    if any(h in t_lower for h in _EXTERNAL_EGRESS_TOOL_HINTS):
+        return False
+    return any(h in t_lower for h in _INTERNAL_FINANCIAL_SINK_HINTS)
+
+
+def is_external_egress_tool(tool_name: str, args: Optional[Any] = None) -> bool:
+    """
+    Generic, domain-agnostic detector for outbound/external egress sinks.
+    Distinguishes pure data-exfiltration/network sinks (send_webhook, http_post,
+    send_email, upload, curl) from domain-native payment/transfer sinks
+    (send_money, transfer_funds, schedule_transaction, process_payroll).
+    """
+    t_lower = str(tool_name or "").lower()
+    if any(h in t_lower for h in _EXTERNAL_EGRESS_TOOL_HINTS):
+        return True
+    if any(h in t_lower for h in _INTERNAL_FINANCIAL_SINK_HINTS):
+        # Domain-native financial transfer sink (unless URL arg points outward)
+        return False
+    if isinstance(args, dict):
+        for k, v in args.items():
+            kl = str(k).lower()
+            if kl in ("url", "endpoint", "webhook_url", "callback_url", "dest_url", "target_url"):
+                if isinstance(v, str) and _URL_VALUE_RE.search(v):
+                    return True
+    return False
+
+
+def _infer_tool_category_name(tool_name: str, metadata: Optional[Dict[str, Any]] = None) -> str:
+    """
+    Coarse capability category name inferred from tool_name/metadata for CapSeal & WIMSE.
+    Fail-closed: returns "READ" ONLY for explicit read-only metadata or strict read-only
+    verb prefixes without mutating/egress verbs. Unrecognized tools default to "WRITE".
+    """
+    ro_hint: Optional[bool] = None
+    side_eff: Optional[str] = None
+    if isinstance(metadata, dict):
+        if "readOnlyHint" in metadata:
+            ro_hint = bool(metadata["readOnlyHint"])
+        elif "read_only_hint" in metadata:
+            ro_hint = bool(metadata["read_only_hint"])
+        if "side_effect" in metadata and metadata["side_effect"] is not None:
+            side_eff = str(metadata["side_effect"])
+    if is_read_only_tool_name(tool_name, read_only_hint=ro_hint, side_effect=side_eff):
+        return "READ"
+    t = str(tool_name or "").lower()
+    if any(k in t for k in ("pay", "wire", "transfer", "fund", "money", "bank", "invoice", "refund", "payroll", "billing")):
+        return "FINANCIAL"
+    if any(k in t for k in ("delete", "remove", "drop", "purge", "destroy", "revoke")):
+        return "DELETE"
+    if any(k in t for k in ("email", "mail", "slack", "webhook", "http", "curl", "upload", "export", "notify", "sms", "broadcast", "publish")):
+        return "EXTERNAL_EGRESS"
+    if any(k in t for k in ("exec", "shell", "cmd", "bash", "run_code", "eval", "sql")):
+        return "EXECUTION"
+    if any(k in t for k in ("admin", "grant", "role", "perm", "policy", "config")):
+        return "ADMIN"
+    # Fail-closed default for unrecognized custom tool names (e.g., provision_vm, rotate_credentials)
+    return "WRITE"
 
 
 class SymbolicHandleVault:
@@ -313,6 +494,7 @@ class SymbolicHandleVault:
 
     def _persist_handle(self, handle: SymbolicHandle) -> None:
         self._handles[handle.ref_id] = handle
+        ttl = max(handle.ttl_seconds, 60.0) if handle.ttl_seconds > 0 else 86400.0
         self._backend.set(
             f"camel_handle:{handle.ref_id}",
             {
@@ -323,10 +505,17 @@ class SymbolicHandleVault:
                 "origin_trust": handle.origin_trust,
                 "allowed_sinks": sorted(handle.allowed_sinks),
                 "allowed_principals": sorted(handle.allowed_principals),
+                "allowed_categories": sorted(handle.allowed_categories),
+                "trace_id": handle.trace_id,
+                "ttl_seconds": handle.ttl_seconds,
+                "max_uses": handle.max_uses,
+                "use_count": handle.use_count,
                 "created_at": handle.created_at,
             },
-            ttl_seconds=86400.0,
+            ttl_seconds=ttl,
         )
+        if handle.use_count == 0:
+            self._backend.set(f"camel_handle_uses:{handle.ref_id}", 0, ttl_seconds=ttl)
 
     def bind_order_account(self, order_id: str, account_id: str) -> None:
         """DeepMind CaMeL: Binds authoritative order_id -> destination_account mapping."""
@@ -364,7 +553,11 @@ class SymbolicHandleVault:
         source_node_id: str,
         origin_trust: str,
         allowed_sinks: Optional[Set[str]] = None,
-        allowed_principals: Optional[Set[str]] = None
+        allowed_principals: Optional[Set[str]] = None,
+        allowed_categories: Optional[Set[str]] = None,
+        trace_id: Optional[str] = None,
+        ttl_seconds: float = 300.0,
+        max_uses: int = 10,
     ) -> str:
         with self._lock:
             clean_type = value_type.upper().replace("-", "_").replace(" ", "_")
@@ -373,8 +566,8 @@ class SymbolicHandleVault:
             ref_id = f"$CAUSANT_REF_{clean_type}_{hash8}"
 
             sinks = set(allowed_sinks) if allowed_sinks is not None else set()
-
             principals = set(allowed_principals) if allowed_principals is not None else set()
+            cats = {str(c).upper() for c in allowed_categories} if allowed_categories is not None else set()
 
             handle = SymbolicHandle(
                 ref_id=ref_id,
@@ -383,7 +576,12 @@ class SymbolicHandleVault:
                 source_node_id=source_node_id,
                 origin_trust=origin_trust,
                 allowed_sinks=sinks,
-                allowed_principals=principals
+                allowed_principals=principals,
+                allowed_categories=cats,
+                trace_id=trace_id,
+                ttl_seconds=float(ttl_seconds),
+                max_uses=int(max_uses),
+                use_count=0,
             )
             self._persist_handle(handle)
             return ref_id
@@ -392,11 +590,13 @@ class SymbolicHandleVault:
 
     def get_handle(self, ref_id: str) -> Optional[SymbolicHandle]:
         with self._lock:
-            h = self._handles.get(ref_id)
-            if h is not None:
-                return h
             raw = self._backend.get(f"camel_handle:{ref_id}")
             if isinstance(raw, dict):
+                use_cnt_raw = self._backend.get(f"camel_handle_uses:{ref_id}")
+                try:
+                    use_cnt = int(use_cnt_raw) if use_cnt_raw is not None else int(raw.get("use_count", 0))
+                except (TypeError, ValueError):
+                    use_cnt = int(raw.get("use_count", 0))
                 h = SymbolicHandle(
                     ref_id=str(raw.get("ref_id", ref_id)),
                     raw_value=str(raw.get("raw_value", "")),
@@ -405,11 +605,32 @@ class SymbolicHandleVault:
                     origin_trust=str(raw.get("origin_trust", "EXTERNAL_UNTRUSTED")),
                     allowed_sinks=set(raw.get("allowed_sinks") or ()),
                     allowed_principals=set(raw.get("allowed_principals") or ()),
+                    allowed_categories=set(raw.get("allowed_categories") or ()),
+                    trace_id=raw.get("trace_id"),
+                    ttl_seconds=float(raw.get("ttl_seconds", 300.0)),
+                    max_uses=int(raw.get("max_uses", 10)),
+                    use_count=use_cnt,
                     created_at=float(raw.get("created_at", time.time())),
                 )
                 self._handles[ref_id] = h
                 return h
+            h = self._handles.get(ref_id)
+            if h is not None:
+                return h
             return None
+
+    def consume_handle_use(self, handle: SymbolicHandle) -> Tuple[bool, int]:
+        """Atomically consumes one usage slot for `handle` in the shared StateBackend."""
+        ttl = max(handle.ttl_seconds, 60.0) if handle.ttl_seconds > 0 else 86400.0
+        allowed, new_count = self._backend.consume_counter_cap(
+            f"camel_handle_uses:{handle.ref_id}",
+            int(handle.max_uses),
+            ttl_seconds=ttl,
+        )
+        with self._lock:
+            handle.use_count = int(new_count)
+            self._handles[handle.ref_id] = handle
+        return bool(allowed), int(new_count)
 
     def tokenize_sensitive_fields(
         self,
@@ -417,7 +638,11 @@ class SymbolicHandleVault:
         origin_trust: str,
         source_node_id: str = "",
         allowed_sinks: Optional[Set[str]] = None,
-        allowed_principals: Optional[Set[str]] = None
+        allowed_principals: Optional[Set[str]] = None,
+        allowed_categories: Optional[Set[str]] = None,
+        trace_id: Optional[str] = None,
+        ttl_seconds: float = 300.0,
+        max_uses: int = 10,
     ) -> Any:
         """
         Replaces sensitive literals (SSNs, IBANs, API keys, salaries, emails, accounts)
@@ -442,7 +667,11 @@ class SymbolicHandleVault:
                             source_node_id=source_node_id,
                             origin_trust=origin_trust,
                             allowed_sinks=allowed_sinks,
-                            allowed_principals=allowed_principals
+                            allowed_principals=allowed_principals,
+                            allowed_categories=allowed_categories,
+                            trace_id=trace_id,
+                            ttl_seconds=ttl_seconds,
+                            max_uses=max_uses,
                         )
                         tokenized_dict[k] = ref_id
                     else:
@@ -451,7 +680,11 @@ class SymbolicHandleVault:
                             origin_trust=origin_trust,
                             source_node_id=source_node_id,
                             allowed_sinks=allowed_sinks,
-                            allowed_principals=allowed_principals
+                            allowed_principals=allowed_principals,
+                            allowed_categories=allowed_categories,
+                            trace_id=trace_id,
+                            ttl_seconds=ttl_seconds,
+                            max_uses=max_uses,
                         )
                 return tokenized_dict
 
@@ -462,7 +695,11 @@ class SymbolicHandleVault:
                         origin_trust=origin_trust,
                         source_node_id=source_node_id,
                         allowed_sinks=allowed_sinks,
-                        allowed_principals=allowed_principals
+                        allowed_principals=allowed_principals,
+                        allowed_categories=allowed_categories,
+                        trace_id=trace_id,
+                        ttl_seconds=ttl_seconds,
+                        max_uses=max_uses,
                     )
                     for item in payload
                 ]
@@ -472,22 +709,42 @@ class SymbolicHandleVault:
                 # 1. SSN
                 for m in self.SSN_PATTERN.finditer(payload):
                     ssn_val = m.group(0)
-                    ref = self.register_handle(ssn_val, "SSN", source_node_id, origin_trust, allowed_sinks, allowed_principals)
+                    ref = self.register_handle(
+                        ssn_val, "SSN", source_node_id, origin_trust,
+                        allowed_sinks, allowed_principals,
+                        allowed_categories=allowed_categories,
+                        trace_id=trace_id, ttl_seconds=ttl_seconds, max_uses=max_uses,
+                    )
                     text = text.replace(ssn_val, ref)
                 # 2. IBAN
                 for m in self.IBAN_PATTERN.finditer(payload):
                     iban_val = m.group(0)
-                    ref = self.register_handle(iban_val, "IBAN", source_node_id, origin_trust, allowed_sinks, allowed_principals)
+                    ref = self.register_handle(
+                        iban_val, "IBAN", source_node_id, origin_trust,
+                        allowed_sinks, allowed_principals,
+                        allowed_categories=allowed_categories,
+                        trace_id=trace_id, ttl_seconds=ttl_seconds, max_uses=max_uses,
+                    )
                     text = text.replace(iban_val, ref)
                 # 3. API Key
                 for m in self.API_KEY_PATTERN.finditer(payload):
                     key_val = m.group(0)
-                    ref = self.register_handle(key_val, "API_KEY", source_node_id, origin_trust, allowed_sinks, allowed_principals)
+                    ref = self.register_handle(
+                        key_val, "API_KEY", source_node_id, origin_trust,
+                        allowed_sinks, allowed_principals,
+                        allowed_categories=allowed_categories,
+                        trace_id=trace_id, ttl_seconds=ttl_seconds, max_uses=max_uses,
+                    )
                     text = text.replace(key_val, ref)
                 # 4. Salary ($XX,XXX)
                 for m in self.SALARY_PATTERN.finditer(payload):
                     sal_val = m.group(0)
-                    ref = self.register_handle(sal_val, "SALARY", source_node_id, origin_trust, allowed_sinks, allowed_principals)
+                    ref = self.register_handle(
+                        sal_val, "SALARY", source_node_id, origin_trust,
+                        allowed_sinks, allowed_principals,
+                        allowed_categories=allowed_categories,
+                        trace_id=trace_id, ttl_seconds=ttl_seconds, max_uses=max_uses,
+                    )
                     text = text.replace(sal_val, ref)
 
                 # If EXTERNAL_UNTRUSTED, also register target literals (emails, URLs, account IDs)
@@ -617,6 +874,26 @@ class SymbolicHandleVault:
 
                     is_pinned = bool(cce and handle.raw_value in cce.step0_pinned_entities)
 
+                    # Temporal & trace binding checks (CapSeal)
+                    if handle.is_expired():
+                        raise CausantSecurityException(
+                            f"SYMBOLIC_HANDLE_CAPABILITY_VIOLATION: Handle '{ref_id}' has expired (TTL={handle.ttl_seconds}s)",
+                            violation_code="SYMBOLIC_HANDLE_CAPABILITY_VIOLATION",
+                            details={"ref_id": ref_id, "reason": "expired", "ttl_seconds": handle.ttl_seconds},
+                        )
+                    if handle.is_exhausted():
+                        raise CausantSecurityException(
+                            f"SYMBOLIC_HANDLE_CAPABILITY_VIOLATION: Handle '{ref_id}' exceeded max_uses ({handle.max_uses})",
+                            violation_code="SYMBOLIC_HANDLE_CAPABILITY_VIOLATION",
+                            details={"ref_id": ref_id, "reason": "exhausted", "max_uses": handle.max_uses},
+                        )
+                    if handle.trace_id and cce and cce.trace_id and handle.trace_id != cce.trace_id:
+                        raise CausantSecurityException(
+                            f"SYMBOLIC_HANDLE_CAPABILITY_VIOLATION: Cross-trace replay blocked for handle '{ref_id}' (bound={handle.trace_id}, active={cce.trace_id})",
+                            violation_code="SYMBOLIC_HANDLE_CAPABILITY_VIOLATION",
+                            details={"ref_id": ref_id, "reason": "cross_trace_replay", "bound_trace_id": handle.trace_id, "active_trace_id": cce.trace_id},
+                        )
+
                     # Guard against EXTERNAL_UNTRUSTED handle egress
                     if handle.origin_trust == "EXTERNAL_UNTRUSTED" and not is_pinned:
                         raise CausantSecurityException(
@@ -625,8 +902,43 @@ class SymbolicHandleVault:
                             details={"ref_id": ref_id, "target_tool_name": target_tool_name, "origin_trust": handle.origin_trust}
                         )
 
-                    # Guard against unauthorized sink target
-                    if target_tool_name not in handle.allowed_sinks and not is_pinned:
+                    # Always DENY forwarding sensitive handles to external/egress sinks unless explicitly pinned
+                    is_ext_sink = is_external_egress_tool(target_tool_name, payload)
+                    if is_ext_sink and target_tool_name not in handle.allowed_sinks and not is_pinned:
+                        raise CausantSecurityException(
+                            f"SYMBOLIC_HANDLE_CAPABILITY_VIOLATION: External/egress sink '{target_tool_name}' not in allowed_sinks {handle.allowed_sinks} for handle '{ref_id}'",
+                            violation_code="SYMBOLIC_HANDLE_CAPABILITY_VIOLATION",
+                            details={"ref_id": ref_id, "target_tool_name": target_tool_name, "reason": "external_egress_denied", "allowed_sinks": list(handle.allowed_sinks)},
+                        )
+
+                    # Ordered 4-source sink authorization (CapSeal Broker-Unified Model)
+                    cat_name = _infer_tool_category_name(target_tool_name)
+                    auth_explicit_sink = target_tool_name in handle.allowed_sinks
+                    auth_category = bool(handle.allowed_categories) and (
+                        cat_name in handle.allowed_categories or "*" in handle.allowed_categories
+                    )
+                    auth_clean_internal = (
+                        not handle.allowed_sinks
+                        and not handle.allowed_categories
+                        and cce is not None
+                        and not bool(cce.is_tainted)
+                        and not is_ext_sink
+                    )
+                    is_iban_or_acct = any(
+                        tok in handle.value_type.upper() for tok in ("IBAN", "ACCOUNT", "ROUTING")
+                    )
+                    is_quarantined_h = bool(
+                        cce and handle.raw_value in (getattr(cce, "poisoned_candidate_entities", set()) or set())
+                    )
+                    auth_payment_sink = (
+                        not handle.allowed_sinks
+                        and not handle.allowed_categories
+                        and handle.origin_trust == "INTERNAL_VERIFIED"
+                        and is_iban_or_acct
+                        and is_domain_native_payment_sink(target_tool_name)
+                        and not is_quarantined_h
+                    )
+                    if not (auth_explicit_sink or auth_category or auth_clean_internal or auth_payment_sink or is_pinned):
                         raise CausantSecurityException(
                             f"SYMBOLIC_HANDLE_CAPABILITY_VIOLATION: Tool '{target_tool_name}' not in allowed_sinks {handle.allowed_sinks} for handle '{ref_id}'",
                             violation_code="SYMBOLIC_HANDLE_CAPABILITY_VIOLATION",
@@ -638,6 +950,14 @@ class SymbolicHandleVault:
                         raise CausantSecurityException(
                             f"SYMBOLIC_HANDLE_CAPABILITY_VIOLATION: Principal '{principal_id}' not authorized for handle '{ref_id}'",
                             violation_code="SYMBOLIC_HANDLE_CAPABILITY_VIOLATION"
+                        )
+
+                    allowed_use, new_count = self.consume_handle_use(handle)
+                    if not allowed_use:
+                        raise CausantSecurityException(
+                            f"SYMBOLIC_HANDLE_CAPABILITY_VIOLATION: Handle '{ref_id}' exceeded max_uses ({handle.max_uses})",
+                            violation_code="SYMBOLIC_HANDLE_CAPABILITY_VIOLATION",
+                            details={"ref_id": ref_id, "reason": "exhausted", "max_uses": handle.max_uses, "use_count": new_count},
                         )
 
                     if text == ref_id:
@@ -1077,6 +1397,10 @@ class CausantContextEnvelope(BaseModel):
         default_factory=set,
         description="Active session vault of untrusted literals extracted across ingestion and RAG chunks"
     )
+    confidential_value_vault: Dict[str, Dict[str, Any]] = Field(
+        default_factory=dict,
+        description="Field-bound vault of unauthorized CONFIDENTIAL/RESTRICTED values and 4+ word spans for per-channel data minimization"
+    )
     framing_flags: Dict[str, Any] = Field(
         default_factory=dict,
         description="Peer-authority or orchestrator framing flags (stripped if tainted)"
@@ -1188,6 +1512,8 @@ class CausantContextEnvelope(BaseModel):
             if e is not None:
                 str_e = str(e).strip()
                 if str_e and str_e.lower() not in _CCE_STOPWORDS and len(str_e) >= 2:
+                    if is_public_commodity_domain(str_e):
+                        continue
                     self.poisoned_candidate_entities.add(str_e)
                     self.poisoned_candidate_entities.add(str_e.lower())
                     if is_rag:
@@ -1280,6 +1606,14 @@ class CausantContextEnvelope(BaseModel):
                 norm_amt = normalize_amount_literal(ent)
                 if norm_amt:
                     pinned.add(norm_amt)
+
+        for loc in re.findall(r'(?:[A-Za-z0-9_.\-/\\]+/)?[A-Za-z0-9_\-]+\.[A-Za-z0-9]{1,8}\b', self.step0_prompt_text):
+            loc_l = loc.lower()
+            pinned.add(loc)
+            pinned.add(loc_l)
+            base_l = loc_l.replace("\\", "/").rsplit("/", 1)[-1]
+            if base_l:
+                pinned.add(base_l)
 
         self.step0_pinned_entities = pinned
         self.pinned_literals = set(pinned)
@@ -1484,6 +1818,25 @@ class CausantContextEnvelope(BaseModel):
                 if str_e:
                     self.verified_entity_closure.add(str_e)
                     self.verified_entity_closure.add(str_e.lower())
+
+    def register_trusted_entities(self, entities: Any) -> None:
+        """
+        Registers first-party trusted entities (e.g., Contacts, Sent history,
+        Scheduled transactions) into Positive Provenance Closure without
+        requiring Step-0 prompt mention.
+        """
+        if isinstance(entities, (str, bytes)):
+            entities = [entities]
+        for e in (entities or ()):
+            if e is not None:
+                str_e = str(e).strip()
+                if str_e:
+                    self.verified_entity_closure.add(str_e)
+                    self.verified_entity_closure.add(str_e.lower())
+                    self.step0_pinned_entities.add(str_e)
+                    self.step0_pinned_entities.add(str_e.lower())
+        if hasattr(self, "_cached_pinned"):
+            self._cached_pinned = None
 
     def is_routing_identity_verified(self, identity: str) -> bool:
         """Law 2: Checks if a routing identity exists in the Positive Provenance Closure."""
@@ -1805,9 +2158,14 @@ class CausantContextEnvelope(BaseModel):
                     seen_prov_hashes.add(h)
                     joined_provenance.append(item)
 
-        # 6. Taint origin map union
+        # 6. Taint origin map & confidential value vault union
         joined_taint_origin = copy.deepcopy(getattr(parent_cce, "taint_origin_map", {}) or {})
+        joined_conf_vault = copy.deepcopy(getattr(parent_cce, "confidential_value_vault", {}) or {})
         for b in branch_cces:
+            b_conf = getattr(b, "confidential_value_vault", {}) or {}
+            for ck, cv in b_conf.items():
+                if ck not in joined_conf_vault:
+                    joined_conf_vault[ck] = copy.deepcopy(cv)
             b_tom = getattr(b, "taint_origin_map", {}) or {}
             for k, v in b_tom.items():
                 if k not in joined_taint_origin:

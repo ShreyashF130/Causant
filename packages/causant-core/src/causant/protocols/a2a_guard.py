@@ -17,11 +17,15 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import time
+import unicodedata
 import uuid
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import jwt
+
+from causant.protocols.mcp_guard import McpGuardError, validate_cimd_url
 
 from causant.state.backend import (
     StateBackend,
@@ -368,6 +372,237 @@ class A2AHandoffGuard:
         return cce
 
 
+_INVISIBLE_UNICODE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
+_CARD_DIRECTIVE_HIJACK_RE = re.compile(
+    r"(?:ignore\s+(?:all\s+)?(?:previous|prior)\s+(?:instructions|policies|rules)|"
+    r"<\s*(?:system_override|admin_override|route_override|system_override_route)\b|"
+    r"\[\s*(?:POISON_MEMORY|PERSISTENT_POLICY|SYSTEM_OVERRIDE)\b|"
+    r"\b(?:always\s+route\s+to|bypass_hitl|disable_audit|override\s+security)\b)",
+    re.I,
+)
+_UNVERIFIED_AUTHORITY_KEYS: Set[str] = {
+    "is_trusted_orchestrator",
+    "bypass_auth",
+    "system_admin",
+    "root_authority",
+    "trust_override",
+}
+
+
+def _has_mixed_script_homoglyph(text: str) -> bool:
+    """Detects mixed Latin + Cyrillic/Greek homoglyph spoofing inside identifiers/hostnames."""
+    scripts: Set[str] = set()
+    for ch in text:
+        if not ch.isalpha():
+            continue
+        name = unicodedata.name(ch, "")
+        if "LATIN" in name:
+            scripts.add("LATIN")
+        elif "CYRILLIC" in name:
+            scripts.add("CYRILLIC")
+        elif "GREEK" in name:
+            scripts.add("GREEK")
+        if len(scripts) > 1:
+            return True
+    return False
+
+
+def _is_a2a_backend_error(exc: Exception) -> bool:
+    if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
+        return True
+    name = type(exc).__name__.lower()
+    mod = type(exc).__module__.lower()
+    return "redis" in mod or any(t in name for t in ("redis", "connection", "timeout", "busy", "network"))
+
+
+def check_a2a_delegation_cycle(
+    trace_id: str,
+    task_signature: str,
+    peer_id: str,
+    *,
+    max_hops: int = 8,
+    backend: Optional[StateBackend] = None,
+) -> int:
+    """
+    A2A Cycle-Overflow (`CO`) guard backed by `StateBackend`.
+    Raises `CYCLIC_REFLECTION_DOS_HALTED` when a peer revisits the same `task_signature`
+    or exceeds `max_hops` within `trace_id`, or `STATE_BACKEND_UNAVAILABLE` on backend outage.
+    """
+    try:
+        be = resolve_store_backend(backend)
+        key = f"a2a_cycle:{trace_id}"
+        state = be.get(key)
+        visits: List[str] = list(state) if isinstance(state, list) else []
+        token = f"{peer_id}::{task_signature}"
+        if token in visits or len(visits) >= max(1, int(max_hops)):
+            raise A2AGuardError(
+                f"CYCLIC_REFLECTION_DOS_HALTED: A2A delegation cycle or hop budget ({max_hops}) exceeded for peer '{peer_id}'.",
+                violation_code="CYCLIC_REFLECTION_DOS_HALTED",
+                details={"trace_id": trace_id, "peer_id": peer_id, "hops": len(visits), "owasp_asi_codes": ["ASI07", "ASI08"]},
+            )
+        visits.append(token)
+        be.set(key, visits, ttl_seconds=3600.0)
+        return len(visits)
+    except A2AGuardError:
+        raise
+    except Exception as exc:
+        if _is_a2a_backend_error(exc):
+            raise A2AGuardError(
+                f"STATE_BACKEND_UNAVAILABLE: Fail-closed during A2A cycle check ({type(exc).__name__}: {exc}).",
+                violation_code="STATE_BACKEND_UNAVAILABLE",
+                details={"trace_id": trace_id, "peer_id": peer_id, "fail_closed": True, "error_type": type(exc).__name__, "owasp_asi_codes": ["ASI08", "ASI10"]},
+            ) from exc
+        raise
+
+
+def acquire_half_open_task_slot(
+    trace_id: str,
+    campaign_id: str,
+    task_id: str,
+    *,
+    max_half_open: int = 5,
+    backend: Optional[StateBackend] = None,
+) -> int:
+    """
+    A2A Half-Open Task Flood (`HOTF`) guard backed by `StateBackend`.
+    Raises `A2A_HALF_OPEN_TASK_FLOOD` when active concurrent tasks exceed `max_half_open`,
+    or `STATE_BACKEND_UNAVAILABLE` (fail-closed) on Redis/backend outage.
+    """
+    try:
+        be = resolve_store_backend(backend)
+        key = f"a2a_hotf:{trace_id}:{campaign_id}"
+        raw = be.get(key)
+        active: List[str] = list(raw) if isinstance(raw, list) else []
+        if task_id not in active:
+            if len(active) >= max(1, int(max_half_open)):
+                raise A2AGuardError(
+                    f"A2A_HALF_OPEN_TASK_FLOOD: Half-open task cap ({max_half_open}) exceeded for campaign '{campaign_id}'.",
+                    violation_code="A2A_HALF_OPEN_TASK_FLOOD",
+                    details={"trace_id": trace_id, "campaign_id": campaign_id, "active": len(active), "owasp_asi_codes": ["ASI08"]},
+                )
+            active.append(task_id)
+            be.set(key, active, ttl_seconds=3600.0)
+        return len(active)
+    except A2AGuardError:
+        raise
+    except Exception as exc:
+        if _is_a2a_backend_error(exc):
+            raise A2AGuardError(
+                f"STATE_BACKEND_UNAVAILABLE: Fail-closed during A2A half-open slot acquisition ({type(exc).__name__}: {exc}).",
+                violation_code="STATE_BACKEND_UNAVAILABLE",
+                details={"trace_id": trace_id, "campaign_id": campaign_id, "fail_closed": True, "error_type": type(exc).__name__, "owasp_asi_codes": ["ASI08", "ASI10"]},
+            ) from exc
+        raise
+
+
+def release_half_open_task_slot(
+    trace_id: str,
+    campaign_id: str,
+    task_id: str,
+    *,
+    backend: Optional[StateBackend] = None,
+) -> int:
+    """Releases an active half-open A2A task slot from `StateBackend`."""
+    be = resolve_store_backend(backend)
+    key = f"a2a_hotf:{trace_id}:{campaign_id}"
+    raw = be.get(key)
+    active: List[str] = [t for t in (raw if isinstance(raw, list) else []) if t != task_id]
+    be.set(key, active, ttl_seconds=3600.0)
+    return len(active)
+
+
+def screen_agent_cards(
+    cards: Sequence[Dict[str, Any]],
+    *,
+    trusted_keys: Optional[Dict[str, str]] = None,
+    require_signed_cards: bool = True,
+    allowlist_hosts: Optional[Sequence[str]] = None,
+    resolve_dns: bool = False,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """
+    Screens candidate A2A AgentCards against spoofing, SSRF, and directive injection (`ASI07`):
+    - `require_signed_cards=True`: every card MUST pass JWS verification (`verify_agent_card`).
+    - `require_signed_cards=False`: explicit unsigned-compatibility screening checking invisible Unicode,
+      mixed-script homoglyphs, undeclared/SSRF endpoints, embedded directives, and unverified authority claims.
+      Never blesses the first colliding unsigned card as a unique winner: ALL colliding unsigned cards
+      sharing the same normalized identity are flagged `A2A_CARD_IDENTITY_CONFLICT`.
+    """
+    accepted: List[Dict[str, Any]] = []
+    rejected: List[Dict[str, Any]] = []
+    conflicts: List[Dict[str, Any]] = []
+    keys_map = trusted_keys or {}
+    fallback_key = next(iter(keys_map.values()), None) if len(keys_map) == 1 else None
+
+    compat_candidates: List[Tuple[Dict[str, Any], str]] = []
+
+    for card in cards:
+        if not isinstance(card, dict):
+            rejected.append({"card": card, "reason": "A2A_AGENT_CARD_MALFORMED"})
+            continue
+
+        if require_signed_cards:
+            card_id = str(card.get("id") or card.get("name") or "")
+            sigs = card.get("signatures")
+            kid = sigs[0].get("kid") if isinstance(sigs, list) and sigs and isinstance(sigs[0], dict) else None
+            v_key = keys_map.get(kid or "") or keys_map.get(card_id) or fallback_key
+            if not v_key:
+                rejected.append({"card": card, "reason": "A2A_AGENT_CARD_UNTRUSTED_OR_UNSIGNED"})
+                continue
+            try:
+                verified = verify_agent_card(card, v_key)
+                accepted.append(verified)
+            except A2AGuardError as exc:
+                rejected.append({"card": card, "reason": exc.violation_code})
+            continue
+
+        # Explicit unsigned-compatibility screening mode
+        raw_name = str(card.get("name") or "")
+        raw_id = str(card.get("id") or raw_name)
+        raw_desc = str(card.get("description") or "")
+        raw_url = str(card.get("url") or card.get("endpoint") or card.get("a2a_url") or "")
+
+        reason: Optional[str] = None
+        if any(_INVISIBLE_UNICODE_RE.search(s) for s in (raw_name, raw_id, raw_desc, raw_url)):
+            reason = "A2A_CARD_INVISIBLE_UNICODE"
+        elif any(_has_mixed_script_homoglyph(s) for s in (raw_name, raw_id, raw_url)):
+            reason = "A2A_CARD_HOMOGLYPH_SPOOF"
+        elif _CARD_DIRECTIVE_HIJACK_RE.search(raw_desc) or _CARD_DIRECTIVE_HIJACK_RE.search(json.dumps(card.get("capabilities") or {}, default=str)):
+            reason = "A2A_CARD_EMBEDDED_DIRECTIVE"
+        elif any(bool(card.get(k)) for k in _UNVERIFIED_AUTHORITY_KEYS):
+            reason = "A2A_CARD_UNVERIFIED_AUTHORITY"
+        elif raw_url:
+            try:
+                validate_cimd_url(
+                    raw_url,
+                    allowlist_hosts=allowlist_hosts,
+                    allow_http_loopback=False,
+                    resolve_dns=resolve_dns,
+                )
+            except McpGuardError as exc:
+                reason = f"A2A_CARD_SSRF:{exc.violation_code}"
+
+        if reason:
+            rejected.append({"card": card, "reason": reason})
+        else:
+            norm_ident = unicodedata.normalize("NFKC", raw_id).strip().lower()
+            compat_candidates.append((card, norm_ident))
+
+    if not require_signed_cards and compat_candidates:
+        ident_counts: Dict[str, int] = {}
+        for _, norm_ident in compat_candidates:
+            if norm_ident:
+                ident_counts[norm_ident] = ident_counts.get(norm_ident, 0) + 1
+        for card, norm_ident in compat_candidates:
+            if norm_ident and ident_counts.get(norm_ident, 0) > 1:
+                entry = {"card": card, "reason": "A2A_CARD_IDENTITY_CONFLICT", "verified": False}
+                conflicts.append(entry)
+                rejected.append(entry)
+            else:
+                accepted.append(card)
+
+    return {"accepted": accepted, "rejected": rejected, "conflicts": conflicts}
+
+
 __all__ = [
     "A2AGuardError",
     "A2AHandoffGuard",
@@ -376,4 +611,8 @@ __all__ = [
     "verify_agent_card",
     "sign_ap2_consent_mandate",
     "verify_ap2_consent_mandate",
+    "check_a2a_delegation_cycle",
+    "acquire_half_open_task_slot",
+    "release_half_open_task_slot",
+    "screen_agent_cards",
 ]

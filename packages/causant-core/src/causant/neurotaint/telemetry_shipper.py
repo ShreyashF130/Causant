@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import concurrent.futures
 import hashlib
 import json
@@ -41,6 +42,16 @@ _TELEMETRY_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
 )
 # Pre-warm worker thread so submission in hot paths takes <0.1ms
 _TELEMETRY_EXECUTOR.submit(lambda: None)
+
+
+def _shutdown_telemetry_executor() -> None:
+    try:
+        _TELEMETRY_EXECUTOR.shutdown(wait=False, cancel_futures=True)
+    except Exception:
+        pass
+
+
+atexit.register(_shutdown_telemetry_executor)
 
 _GLOBAL_OUTBOX = None
 _OUTBOX_LOCK = threading.Lock()

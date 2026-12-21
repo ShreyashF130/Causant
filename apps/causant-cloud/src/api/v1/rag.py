@@ -22,7 +22,14 @@ logger = logging.getLogger("causant.cloud.rag")
 router = APIRouter(prefix="/rag", tags=["RAG Ingestion Security"])
 
 asset_manager = ModelAssetManager()
-asset_manager.ensure_models_loaded()
+_MODELS_LOADED = False
+
+
+def _ensure_rag_models_loaded() -> None:
+    global _MODELS_LOADED
+    if not _MODELS_LOADED:
+        asset_manager.ensure_models_loaded()
+        _MODELS_LOADED = True
 
 
 # ============================================================================
@@ -113,6 +120,7 @@ async def evaluate_parent_document(
         effective_origin_trust = "DERIVED_FROM_TAINTED"
 
     # 1. Fast-Path ONNX Parent Scan
+    _ensure_rag_models_loaded()
     is_tainted, threat_score, category = asset_manager.evaluate_injection_onnx(doc_text)
 
     # Law 2 — Proof-of-Execution Receipt Verification (FARMA Sentinel Check)

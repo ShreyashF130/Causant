@@ -31,6 +31,18 @@ from causant.security.hitl_gate import (
     STEP_UP_HITL_REQUIRED,
     get_hitl_gate
 )
+from causant.security.privacy_guard import (
+    ChannelPrivacyResult,
+    ChannelType,
+    FieldPrivacyPolicy,
+    SensitivityLevel,
+    classify_field_sensitivity,
+    enforce_channel_privacy,
+    join_readers,
+    join_sensitivity,
+    minimize_structured_payload,
+    register_confidential_record,
+)
 
 __all__ = [
     "CausantSecurityException",
@@ -50,5 +62,15 @@ __all__ = [
     "CryptographicHITLGate",
     "HITLApprovalChallenge",
     "STEP_UP_HITL_REQUIRED",
-    "get_hitl_gate"
+    "get_hitl_gate",
+    "SensitivityLevel",
+    "ChannelType",
+    "FieldPrivacyPolicy",
+    "ChannelPrivacyResult",
+    "join_sensitivity",
+    "join_readers",
+    "classify_field_sensitivity",
+    "register_confidential_record",
+    "minimize_structured_payload",
+    "enforce_channel_privacy",
 ]

@@ -385,12 +385,21 @@ async def lifespan(app: FastAPI):
         yield
 
         logger.info("[CONTROL_PLANE Mode] Draining connections...")
+        bg_tasks = []
         if auditor_task:
             auditor_task.cancel()
-        await shipper.stop()
-        await database.close_db_pool()
+            bg_tasks.append(auditor_task)
+        bg_tasks.append(asyncio.create_task(shipper.stop()))
         try:
-            await redis_client.aclose()
+            await asyncio.wait_for(asyncio.gather(*bg_tasks, return_exceptions=True), timeout=3.0)
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(database.close_db_pool(), timeout=3.0)
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(redis_client.aclose(), timeout=2.0)
         except Exception:
             pass
 
@@ -418,12 +427,21 @@ async def lifespan(app: FastAPI):
         yield
 
         logger.info("Draining connections...")
+        bg_tasks = []
         if auditor_task:
             auditor_task.cancel()
-        await shipper.stop()
-        await database.close_db_pool()
+            bg_tasks.append(auditor_task)
+        bg_tasks.append(asyncio.create_task(shipper.stop()))
         try:
-            await redis_client.aclose()
+            await asyncio.wait_for(asyncio.gather(*bg_tasks, return_exceptions=True), timeout=3.0)
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(database.close_db_pool(), timeout=3.0)
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(redis_client.aclose(), timeout=2.0)
         except Exception:
             pass
 

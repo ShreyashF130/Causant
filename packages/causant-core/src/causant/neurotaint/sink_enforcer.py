@@ -29,6 +29,12 @@ from causant.neurotaint.telemetry_shipper import (
 from causant.neurotaint.witness import compile_forensic_witness
 from causant.security.hitl_gate import STEP_UP_HITL_REQUIRED
 from causant.security.manifest_registry import ToolManifestRegistry
+from causant.security.privacy_guard import (
+    ChannelType,
+    FieldPrivacyPolicy,
+    enforce_channel_privacy,
+    register_confidential_record,
+)
 from causant.state.backend import TRACE_REVOKED_KILL_SWITCH, is_trace_revoked
 from causant.state.context import _context_active_cce, _context_active_router
 from urllib.parse import urlparse
@@ -1171,6 +1177,10 @@ __all__ = [
     "verify_tool_manifest_before_execution",
     "detokenize_args_if_permitted",
     "tokenize_boundary_secrets",
+    "enforce_channel_privacy",
+    "register_confidential_record",
+    "ChannelType",
+    "FieldPrivacyPolicy",
     "normalize_violation_code",
     "scrub_shared_memory_context",
     "prepare_zone4_sink_args",

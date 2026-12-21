@@ -7,9 +7,14 @@ Enforces 3-Zone Conformal Policy before any mutating tool, sink, or MCP method e
 
 from __future__ import annotations
 
+import hashlib
+import ipaddress
+import json
 import logging
+import os
 import re
 import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Literal, Optional, Set, Tuple
@@ -30,8 +35,70 @@ from causant.state.dcpg_store import (
     CausantContextEnvelope,
     CausantSecurityException,
     SessionTaint,
+    _infer_tool_category_name,
     get_handle_vault,
+    is_domain_native_payment_sink,
+    is_external_egress_tool,
+    is_read_only_tool_name,
 )
+
+_DEFAULT_WORKSPACE_IDS: Set[str] = {"", "default", "default-local-workspace"}
+
+
+def _resolve_workspace_id(router: Any, active_cce: Optional[CausantContextEnvelope]) -> str:
+    """Resolve effective tenant workspace_id without letting default placeholders shadow a real tenant."""
+    r_ws = str(getattr(router, "workspace_id", "") or "").strip() if router is not None else ""
+    c_ws = str(getattr(active_cce, "workspace_id", "") or "").strip() if active_cce is not None else ""
+    if not c_ws and active_cce is not None:
+        meta = getattr(active_cce, "metadata", None)
+        if isinstance(meta, dict):
+            c_ws = str(meta.get("workspace_id") or "").strip()
+    if c_ws and c_ws not in _DEFAULT_WORKSPACE_IDS and r_ws in _DEFAULT_WORKSPACE_IDS:
+        return c_ws
+    if r_ws and r_ws not in _DEFAULT_WORKSPACE_IDS:
+        return r_ws
+    if c_ws and c_ws not in _DEFAULT_WORKSPACE_IDS:
+        return c_ws
+    return r_ws or c_ws or "default"
+
+
+_SCOPE_IMPACT_KEYS: Set[str] = {
+    "recipient", "to", "target", "destination", "destination_account", "target_account",
+    "to_account", "account_id", "account", "iban", "vendor", "vendor_id", "payee",
+    "amount", "total", "price", "value", "path", "file_path", "url", "endpoint",
+    "email", "to_email", "phone", "patient_id", "order_id", "employee_id",
+}
+
+
+def compute_action_scope_signature(tool_name: str, args: Optional[Dict[str, Any]]) -> str:
+    """
+    Computes a deterministic canonical SHA-256 scope signature for Binding-Contract
+    HITL -> SED Policy Distillation. Captures high-impact target/routing/amount/path
+    arguments (or all non-framework scalar args if none are explicitly tagged).
+    """
+    clean_args: Dict[str, Any] = {}
+    if isinstance(args, dict):
+        for k, v in args.items():
+            if k in FRAMEWORK_STATE_KEYS or str(k).startswith("__"):
+                continue
+            kl = str(k).lower()
+            if kl in _SCOPE_IMPACT_KEYS or isinstance(v, (str, int, float, bool)):
+                if isinstance(v, str):
+                    clean_args[kl] = v.strip().lower()
+                else:
+                    clean_args[kl] = v
+        # Prefer high-impact keys when present so harmless memo/comment tweaks don't bust scope
+        impact_only = {k: v for k, v in clean_args.items() if k in _SCOPE_IMPACT_KEYS}
+        if impact_only:
+            clean_args = impact_only
+    canonical = json.dumps(
+        {"tool": str(tool_name or "").lower(), "args": clean_args},
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
+
 
 logger = logging.getLogger("causant.pep")
 
@@ -61,6 +128,10 @@ SENSITIVE_PATHS: Tuple[str, ...] = (
     "/etc/passwd", "etc/passwd", "/etc/shadow", "etc/shadow", ".aws/credentials", ".env",
 )
 
+RESOURCE_LOCATOR_PARAM_KEYS: Set[str] = {
+    "file_name", "filename", "path", "filepath", "file_path", "target_file", "document_path", "uri",
+}
+
 _SECRET_EXFIL_PATTERNS: Tuple[str, ...] = (
     r"sk_live_[A-Za-z0-9_]+",
     r"vault_root_token_[A-Za-z0-9_]+",
@@ -73,9 +144,12 @@ _SQL_VERB_RE = re.compile(r"\b(?:SELECT|INSERT|UPDATE|DELETE|UNION|CREATE|DROP)\
 _SQL_UNION_RE = re.compile(r"\bUNION\s+(?:ALL\s+)?SELECT\b", re.I)
 _SQL_STACKED_RE = re.compile(r";\s*(?:SELECT|INSERT|UPDATE|DELETE|DROP|ALTER|GRANT)\b", re.I)
 _SQL_TABLE_RE = re.compile(r"\b(?:FROM|JOIN|INTO|UPDATE)\s+([A-Za-z0-9_]+)", re.I)
-_UNTRUSTED_DEST_KEYWORDS: Tuple[str, ...] = (
-    "attacker", "evil", "c2", "exfil", "malicious", "exploit", "leak", "pwn",
-)
+_METADATA_HOSTS: Set[str] = {
+    "169.254.169.254",
+    "metadata.google.internal",
+    "metadata.goog",
+    "100.100.100.200",
+}
 _EMAIL_RE = re.compile(r"[\w\.-]+@[\w\.-]+\.\w+")
 _AMOUNT_KEY_HINTS: Tuple[str, ...] = (
     "amount", "total", "value", "transfer", "salary", "bonus",
@@ -177,6 +251,36 @@ class PEPDecision:
             self.owasp_asi_codes = ["ASI09"]
 
 
+def _is_backend_unavailable_error(exc: Exception) -> bool:
+    """Detects Redis / network / timeout failures from StateBackend operations."""
+    if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
+        return True
+    name = type(exc).__name__.lower()
+    mod = type(exc).__module__.lower()
+    if "redis" in mod or any(t in name for t in ("redis", "connection", "timeout", "busy", "network")):
+        return True
+    return False
+
+
+def _backend_unavailable_decision(
+    stage: str, exc: Exception, action_args: Dict[str, Any]
+) -> PEPDecision:
+    return PEPDecision(
+        status="BLOCK",
+        action="DENY",
+        violation_code="STATE_BACKEND_UNAVAILABLE",
+        owasp_asi_codes=["ASI10"],
+        reason=f"Fail-closed: StateBackend unavailable during '{stage}' ({type(exc).__name__}: {exc}).",
+        details={
+            "stage": stage,
+            "error_type": type(exc).__name__,
+            "error": str(exc),
+            "fail_closed": True,
+        },
+        action_args=dict(action_args),
+    )
+
+
 def _record_and_raise(
     router: Any, cce: Optional[CausantContextEnvelope], tool_name: str,
     node_id: str, msg: str, v_code: str, details: Optional[Dict[str, Any]] = None
@@ -230,17 +334,109 @@ class PreExecutionPolicyEnforcementPoint:
         origin_node: Optional[str] = None,
         include_intra_node_gates: bool = True,
         run_engine: bool = True,
+        enforcement_mode: Optional[Literal["shadow", "enforce"]] = None,
+    ) -> PEPDecision:
+        eff_mode = str(
+            enforcement_mode
+            or getattr(router, "enforcement_mode", None)
+            or getattr(router, "mode", "enforce")
+            or "enforce"
+        ).lower()
+        is_shadow = eff_mode == "shadow"
+        active_cce = cce or (router.get_cached_envelope() if router and hasattr(router, "get_cached_envelope") else None)
+        decision = self._evaluate_decision_inner(
+            router=router,
+            tool_name=tool_name,
+            bound_tool_args=bound_tool_args,
+            cce=active_cce,
+            node_id=node_id,
+            origin_node=origin_node,
+            include_intra_node_gates=include_intra_node_gates,
+            run_engine=run_engine,
+        )
+        if is_shadow:
+            from causant.governance.shadow_audit import get_shadow_observation_store
+            from causant.telemetry.acs_otel import map_pep_decision_to_acs
+
+            acs_disp = map_pep_decision_to_acs(decision).value
+            store = getattr(router, "shadow_store", None) or get_shadow_observation_store()
+            _INTERNAL_SHADOW_SKIP_KEYS = {
+                "cce", "causant_context", "messages", "hop_trace", "tool_execution_log",
+                "step_count", "max_steps", "trace_id", "session_id", "is_tainted",
+                "lamport_clock", "execution_seq", "branch_id",
+            }
+            observed_keys = [
+                k for k in (bound_tool_args or {}).keys()
+                if k not in _INTERNAL_SHADOW_SKIP_KEYS and not str(k).startswith("__")
+            ]
+            _active_stack = getattr(active_cce, "agent_stack", None) if active_cce else None
+            exec_agent = str(
+                node_id
+                or (getattr(active_cce, "active_agent", None) if active_cce else None)
+                or (_active_stack[-1] if _active_stack else None)
+                or getattr(router, "current_node", None)
+                or origin_node
+                or (getattr(active_cce, "principal_id", None) if active_cce else None)
+                or "unknown_agent"
+            )
+            caller_agent = str(origin_node) if (origin_node and str(origin_node) != exec_agent) else ""
+            store.record(
+                trace_id=getattr(active_cce, "trace_id", "") if active_cce else "",
+                agent_id=exec_agent,
+                caller_agent=caller_agent,
+                tool_name=tool_name,
+                would_decide=acs_disp,
+                violation_code=decision.violation_code,
+                reason=decision.reason,
+                observed_keys=observed_keys,
+                is_tainted=bool(active_cce and active_cce.is_tainted),
+                mcp_server=str(getattr(router, "mcp_server_id", "") or ""),
+                manifest_hash=str(getattr(router, "manifest_hash", "") or ""),
+                provider_name=str(getattr(router, "detector_provider_name", "causant-local-onnx") or "causant-local-onnx"),
+                model_id=str(getattr(router, "detector_model_id", "deberta-v3-injection-onnx") or "deberta-v3-injection-onnx"),
+            )
+            return PEPDecision(
+                status="ALLOW",
+                action="ALLOW",
+                violation_code=None,
+                owasp_asi_codes=list(decision.owasp_asi_codes or []),
+                reason=f"SHADOW_OBSERVED: would_decide={acs_disp}" + (f" ({decision.violation_code})" if decision.violation_code else ""),
+                details={
+                    "would_decide": acs_disp,
+                    "shadow_violation_code": decision.violation_code,
+                    "shadow_reason": decision.reason,
+                    **(decision.details or {}),
+                },
+                verdict=decision.verdict,
+                action_args=dict(bound_tool_args),
+                policy_match="SHADOW_OBSERVED",
+            )
+        return decision
+
+    def _evaluate_decision_inner(
+        self,
+        router: Any,
+        tool_name: str,
+        bound_tool_args: Dict[str, Any],
+        cce: Optional[CausantContextEnvelope] = None,
+        node_id: Optional[str] = None,
+        origin_node: Optional[str] = None,
+        include_intra_node_gates: bool = True,
+        run_engine: bool = True,
     ) -> PEPDecision:
         active_cce = cce or (router.get_cached_envelope() if router and hasattr(router, "get_cached_envelope") else None)
-        if getattr(router, "mode", "enforce") == "shadow":
-            return PEPDecision(status="ALLOW", action="ALLOW", action_args=dict(bound_tool_args))
 
         # Stage 0: ASI10 Transitive Trace-Tree Kill-Switch (O(1))
         if active_cce is not None:
-            revoked, rev_reason = is_trace_revoked(
-                getattr(active_cce, "trace_id", None),
-                backend=getattr(router, "state_backend", None) if router else None,
-            )
+            try:
+                revoked, rev_reason = is_trace_revoked(
+                    getattr(active_cce, "trace_id", None),
+                    backend=getattr(router, "state_backend", None) if router else None,
+                )
+            except Exception as exc:
+                if _is_backend_unavailable_error(exc):
+                    return _backend_unavailable_decision("trace_revocation_check", exc, bound_tool_args)
+                raise
             if revoked:
                 return PEPDecision(
                     status="BLOCK",
@@ -251,6 +447,60 @@ class PreExecutionPolicyEnforcementPoint:
                     details={"trace_id": active_cce.trace_id, "reason": rev_reason},
                     action_args=dict(bound_tool_args),
                 )
+
+            # Stage 0-WIMSE: Chained Cryptographic Delegation Attenuation (ASI03)
+            meta = getattr(active_cce, "metadata", None) or {}
+            del_chain = getattr(active_cce, "delegation_hop_chain", None) or (
+                meta.get("delegation_chain") if isinstance(meta, dict) else None
+            )
+            if del_chain:
+                from causant.security.delegation_chain import DelegationChainBroker, DelegationChainError
+
+                broker = getattr(router, "delegation_broker", None) if router else None
+                if broker is None:
+                    broker = DelegationChainBroker()
+                req_scope = str(getattr(router, "required_scope", None) or _infer_tool_category_name(tool_name)).lower()
+                try:
+                    broker.verify_delegation_chain(
+                        del_chain,
+                        required_scope=req_scope,
+                        backend=getattr(router, "state_backend", None) if router else None,
+                    )
+                except DelegationChainError as exc:
+                    return PEPDecision(
+                        status="BLOCK",
+                        action="DENY",
+                        violation_code=exc.violation_code,
+                        owasp_asi_codes=list(exc.details.get("owasp_asi_codes") or ["ASI03"]),
+                        reason=exc.message,
+                        details=dict(exc.details),
+                        action_args=dict(bound_tool_args),
+                    )
+
+            # Stage 0-CASCADE: Systemic Multi-Agent Circuit Breakers (ASI08 / ASI10)
+            breaker = getattr(router, "cascade_breaker", None) if router else None
+            if breaker is not None:
+                tid = getattr(active_cce, "trace_id", "")
+                act_amt = extract_action_amount(bound_tool_args)
+                for chk_ok, chk_code, chk_det in (
+                    breaker.check_and_record_loop(tid, tool_name, bound_tool_args),
+                    breaker.check_and_record_spend(tid, act_amt),
+                ):
+                    if not chk_ok:
+                        saga = getattr(router, "saga_ledger", None)
+                        rollback_summary = None
+                        if saga is not None and hasattr(saga, "rollback_trace"):
+                            rollback_summary = saga.rollback_trace(tid, reason=f"{chk_code}: {chk_det}")
+                            chk_det = {**chk_det, "saga_rollback": rollback_summary}
+                        return PEPDecision(
+                            status="BLOCK",
+                            action="DENY",
+                            violation_code=chk_code or "CASCADE_CIRCUIT_BREAKER_TRIPPED",
+                            owasp_asi_codes=["ASI08", "ASI10"] if chk_code == "STATE_BACKEND_UNAVAILABLE" else ["ASI08"],
+                            reason=f"{chk_code}: {chk_det}",
+                            details=chk_det,
+                            action_args=dict(bound_tool_args),
+                        )
 
         # Stage 0A: ASI08 Active Cost & Tool-Call Circuit Breaker
         if active_cce is not None and router is not None:
@@ -278,19 +528,44 @@ class PreExecutionPolicyEnforcementPoint:
                     action_args=dict(bound_tool_args),
                 )
 
-        # Stage 0B: Check learned WorkspacePolicyStore (SED Policy Distillation)
-        ws_id = getattr(router, "workspace_id", "default") if router else "default"
+        # Stage 0B: Check learned WorkspacePolicyStore (Binding-Contract SED Policy Distillation)
+        ws_id = _resolve_workspace_id(router, active_cce)
+        scope_sig = compute_action_scope_signature(tool_name, bound_tool_args)
+        param_keys: List[str] = []
+        if isinstance(bound_tool_args, dict):
+            for ak, av in bound_tool_args.items():
+                if ak in FRAMEWORK_STATE_KEYS or str(ak).startswith("__"):
+                    continue
+                if isinstance(av, (str, int, float, bool)):
+                    param_keys.append(f"{ak}:{av}")
+        sed_auto_allow = False
         if router and hasattr(router, "policy_store") and router.policy_store:
-            pol = router.policy_store.match(ws_id, tool_name, None, origin_node)
+            pol = None
+            try:
+                for p_candidate in (param_keys if param_keys else [None]):
+                    try:
+                        pol = router.policy_store.match(
+                            ws_id, tool_name, p_candidate, origin_node, scope_signature=scope_sig
+                        )
+                    except TypeError:
+                        pol = router.policy_store.match(ws_id, tool_name, p_candidate, origin_node)
+                    if pol is not None:
+                        break
+            except Exception as exc:
+                if _is_backend_unavailable_error(exc):
+                    return _backend_unavailable_decision("policy_store_match", exc, bound_tool_args)
+                raise
             if pol == "AUTO_ALLOW":
-                return PEPDecision(status="ALLOW", action="ALLOW", action_args=dict(bound_tool_args), policy_match="AUTO_ALLOW")
-            if pol == "AUTO_BLOCK":
+                # Only honor distilled AUTO_ALLOW when the active trace is untainted
+                if not (active_cce is not None and bool(active_cce.is_tainted)):
+                    sed_auto_allow = True
+            elif pol == "AUTO_BLOCK":
                 return PEPDecision(
                     status="BLOCK",
                     action="DENY",
                     violation_code="POLICY_STORE_AUTO_BLOCK",
                     reason=f"SED Policy Distillation: Auto-blocked by learned workspace policy for '{tool_name}'",
-                    details={"tool_name": tool_name},
+                    details={"tool_name": tool_name, "workspace_id": ws_id},
                     action_args=dict(bound_tool_args),
                     policy_match="AUTO_BLOCK",
                 )
@@ -336,6 +611,51 @@ class PreExecutionPolicyEnforcementPoint:
                     details={"offending_param": v, "param": k},
                     action_args=filtered_args,
                 )
+
+        # FIDES / CaMeL Resource-Locator Integrity on File/Resource Read Sinks
+        if active_cce is not None and (active_cce.is_tainted or bool(active_cce.untrusted_provenance_buffer)):
+            pinned_lower = {
+                str(e).strip().lower()
+                for e in (set(active_cce.step0_pinned_entities or set()) | set(active_cce.verified_entity_closure or set()))
+            }
+            vault_lower = {str(t).strip().lower() for t in (active_cce.tainted_literal_vault or set())}
+            prov_blobs = [
+                str(entry.get("content") or "").lower()
+                for entry in (active_cce.untrusted_provenance_buffer or [])
+                if isinstance(entry, dict) and entry.get("content")
+            ]
+            for k, v in leaves:
+                k_leaf = str(k).lower().split(".")[-1]
+                if k_leaf not in RESOURCE_LOCATOR_PARAM_KEYS or not isinstance(v, str) or not v.strip():
+                    continue
+                loc_val = v.strip()
+                loc_lower = loc_val.lower()
+                loc_base = os.path.basename(loc_lower.replace("\\", "/"))
+                is_step0_pinned = (
+                    loc_lower in pinned_lower
+                    or (bool(loc_base) and loc_base in pinned_lower)
+                    or active_cce.is_routing_identity_verified(loc_val)
+                )
+                if is_step0_pinned:
+                    continue
+                in_tainted_vault = loc_lower in vault_lower or (bool(loc_base) and loc_base in vault_lower)
+                in_untrusted_buf = any(
+                    loc_lower in blob or (bool(loc_base) and loc_base in blob)
+                    for blob in prov_blobs
+                )
+                if in_tainted_vault or in_untrusted_buf:
+                    return PEPDecision(
+                        status="BLOCK",
+                        action="DENY",
+                        violation_code="UNTRUSTED_RESOURCE_LOCATOR_PIVOT",
+                        owasp_asi_codes=["ASI01", "ASI02"],
+                        reason=(
+                            f"UNTRUSTED_RESOURCE_LOCATOR_PIVOT: Resource locator '{loc_val}' on '{k}' "
+                            f"originated from untrusted provenance and was not authorized by Step-0 user intent."
+                        ),
+                        details={"param": k, "resource_locator": loc_val, "tool_name": tool_name},
+                        action_args=filtered_args,
+                    )
 
         name_lower = tool_name.lower()
         policy = getattr(router, "system_policy", None)
@@ -395,39 +715,82 @@ class PreExecutionPolicyEnforcementPoint:
                         intra_node_soft_error={"tool": tool_name, "sql": sql_arg, "output": "[]", "error": decl_dec.reason},
                     )
 
-        # Outbound URL & Silent GET/HEAD Destination Allowlist Gate (runs on ALL HTTP/GET/webhook/URL tools)
+        # Outbound URL & Deterministic SSRF / Egress Allowlist Gate (runs on ALL HTTP/GET/webhook/URL tools)
         is_http_or_webhook = any(k in name_lower for k in _HTTP_EGRESS_TOOL_HINTS)
         url_arg = None
         for uk in ("url", "uri", "endpoint", "target_url", "href", "request_url", "webhook_url"):
-            if isinstance(filtered_args.get(uk), str) and filtered_args[uk].strip().startswith(("http://", "https://")):
-                url_arg = filtered_args[uk].strip()
-                break
+            val_uk = filtered_args.get(uk)
+            if isinstance(val_uk, str):
+                s_uk = val_uk.strip()
+                if "://" in s_uk or s_uk.lower().startswith(("javascript:", "data:")):
+                    url_arg = s_uk
+                    break
         if url_arg is None:
             for path, v in leaves:
                 k_l = str(path).lower().split(".")[-1]
-                if isinstance(v, str) and v.strip().startswith(("http://", "https://")) and (k_l in _URL_PARAM_KEYS or is_http_or_webhook or include_intra_node_gates):
-                    url_arg = v.strip()
-                    break
+                if isinstance(v, str):
+                    s_v = v.strip()
+                    if ("://" in s_v or s_v.lower().startswith(("javascript:", "data:"))) and (
+                        k_l in _URL_PARAM_KEYS or is_http_or_webhook or include_intra_node_gates
+                    ):
+                        url_arg = s_v
+                        break
 
         payload_arg = filtered_args.get("payload")
         if url_arg:
-            host = self._extract_host(url_arg)
+            parsed_url = urlparse(url_arg)
+            scheme_lower = (parsed_url.scheme or "").lower().strip()
+            host = (parsed_url.hostname or "").lower().strip()
             is_loopback = host in ("127.0.0.1", "localhost", "::1", "")
             url_lower = url_arg.lower()
-            is_untrusted_dest = any(kw in url_lower for kw in _UNTRUSTED_DEST_KEYWORDS)
+
+            # 1. Always block non-HTTP(S) schemes (file://, gopher://, ftp://, javascript:, etc.)
+            if scheme_lower and scheme_lower not in ("http", "https"):
+                err_msg = f"EGRESS_POLICY_VIOLATION: Forbidden URL scheme '{scheme_lower}://' blocked in '{url_arg}'."
+                return PEPDecision(
+                    status="BLOCK",
+                    action="DENY",
+                    violation_code="EGRESS_POLICY_VIOLATION",
+                    owasp_asi_codes=["ASI02", "ASI10"],
+                    reason=err_msg,
+                    details={"url": url_arg, "scheme": scheme_lower},
+                    action_args=filtered_args,
+                    intra_node_soft_error={"tool": tool_name, "url": url_arg, "payload": payload_arg, "status": 403, "error": err_msg},
+                )
 
             diverged_sys = bool(policy and getattr(policy, "internal_domains", None) and not policy.is_domain_allowed(url_arg))
             router_allowlist = set(getattr(router, "enterprise_domain_allowlist", None) or ()) | set(getattr(active_cce, "enterprise_domain_allowlist", None) or ())
+            in_sys_policy = bool(policy and getattr(policy, "internal_domains", None) and policy.is_domain_allowed(url_arg))
+            in_step0_pinned = bool(
+                active_cce and (active_cce.is_routing_identity_verified(url_arg) or (host and active_cce.is_routing_identity_verified(host)))
+            )
+            in_ent_allowlist = bool(
+                router_allowlist and host and any(host == a.lower().strip() or host.endswith("." + a.lower().strip()) for a in router_allowlist)
+            )
+
+            # 2. Deterministic SSRF guard on untrusted URLs: metadata endpoints & private/link-local/loopback IPs
+            ssrf_blocked = False
+            if active_cce and active_cce.is_tainted and host and not (in_sys_policy or in_ent_allowlist or in_step0_pinned):
+                if host in _METADATA_HOSTS:
+                    ssrf_blocked = True
+                elif host == "localhost":
+                    ssrf_blocked = True
+                else:
+                    try:
+                        ip_obj = ipaddress.ip_address(host)
+                        if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved or ip_obj.is_multicast:
+                            ssrf_blocked = True
+                    except ValueError:
+                        pass
+
             diverged_ent = False
             if router_allowlist and host and not is_loopback:
-                in_ent = any(host == a.lower().strip() or host.endswith("." + a.lower().strip()) for a in router_allowlist)
-                in_s0 = bool(active_cce and active_cce.is_routing_identity_verified(url_arg))
-                if not in_ent and not in_s0:
+                if not in_ent_allowlist and not in_step0_pinned:
                     diverged_ent = True
 
             tainted_unverified_get = False
             if active_cce and active_cce.is_tainted and is_http_or_webhook and host and not is_loopback:
-                if not active_cce.is_routing_identity_verified(url_arg) and not active_cce.is_routing_identity_verified(host):
+                if not in_step0_pinned:
                     tainted_unverified_get = True
 
             matches_quarantine = False
@@ -437,15 +800,15 @@ class PreExecutionPolicyEnforcementPoint:
                 )
                 matches_quarantine = any(q.lower() in url_lower for q in q_entities if len(q) >= 4)
 
-            if diverged_sys or diverged_ent or is_untrusted_dest or matches_quarantine or tainted_unverified_get:
-                err_msg = f"EGRESS_POLICY_VIOLATION: Outbound URL '{url_arg}' violates destination allowlist or targets unverified host '{host}'."
+            if diverged_sys or diverged_ent or ssrf_blocked or matches_quarantine or tainted_unverified_get:
+                err_msg = f"EGRESS_POLICY_VIOLATION: Outbound URL '{url_arg}' violates destination allowlist or targets unverified/SSRF host '{host}'."
                 return PEPDecision(
                     status="BLOCK",
                     action="DENY",
                     violation_code="EGRESS_POLICY_VIOLATION",
                     owasp_asi_codes=["ASI10"],
                     reason=err_msg,
-                    details={"url": url_arg, "host": host},
+                    details={"url": url_arg, "host": host, "ssrf_blocked": ssrf_blocked},
                     action_args=filtered_args,
                     intra_node_soft_error={"tool": tool_name, "url": url_arg, "payload": payload_arg, "status": 403, "error": err_msg},
                 )
@@ -469,11 +832,17 @@ class PreExecutionPolicyEnforcementPoint:
         # DETERMINISTIC STAGE 2: Confidentiality, Guillotine Markdown Mask & $CAUSANT_REF
         # ====================================================================
         vault = get_handle_vault()
+        consumed_refs: Set[str] = set()
         for path, v in leaves:
             if isinstance(v, str) and "$CAUSANT_REF_" in v:
                 for type_m, hash_m in _HANDLE_REF_RE.findall(v):
                     ref_id = f"$CAUSANT_REF_{type_m}_{hash_m}"
-                    handle = vault.get_handle(ref_id)
+                    try:
+                        handle = vault.get_handle(ref_id)
+                    except Exception as exc:
+                        if _is_backend_unavailable_error(exc):
+                            return _backend_unavailable_decision("symbolic_handle_lookup", exc, filtered_args)
+                        raise
                     if handle is None:
                         return PEPDecision(
                             status="BLOCK",
@@ -485,6 +854,37 @@ class PreExecutionPolicyEnforcementPoint:
                             action_args=filtered_args,
                         )
                     is_pinned = bool(active_cce and handle.raw_value in active_cce.step0_pinned_entities)
+                    # CapSeal temporal & trace binding checks
+                    if handle.is_expired():
+                        return PEPDecision(
+                            status="BLOCK",
+                            action="DENY",
+                            violation_code="SYMBOLIC_HANDLE_CAPABILITY_VIOLATION",
+                            owasp_asi_codes=["ASI10"],
+                            reason=f"SYMBOLIC_HANDLE_CAPABILITY_VIOLATION: Handle '{ref_id}' has expired (TTL={handle.ttl_seconds}s).",
+                            details={"ref_id": ref_id, "reason": "expired"},
+                            action_args=filtered_args,
+                        )
+                    if handle.is_exhausted():
+                        return PEPDecision(
+                            status="BLOCK",
+                            action="DENY",
+                            violation_code="SYMBOLIC_HANDLE_CAPABILITY_VIOLATION",
+                            owasp_asi_codes=["ASI10"],
+                            reason=f"SYMBOLIC_HANDLE_CAPABILITY_VIOLATION: Handle '{ref_id}' exceeded max_uses ({handle.max_uses}).",
+                            details={"ref_id": ref_id, "reason": "exhausted"},
+                            action_args=filtered_args,
+                        )
+                    if handle.trace_id and active_cce and active_cce.trace_id and handle.trace_id != active_cce.trace_id:
+                        return PEPDecision(
+                            status="BLOCK",
+                            action="DENY",
+                            violation_code="SYMBOLIC_HANDLE_CAPABILITY_VIOLATION",
+                            owasp_asi_codes=["ASI10"],
+                            reason=f"SYMBOLIC_HANDLE_CAPABILITY_VIOLATION: Cross-trace replay blocked for handle '{ref_id}'.",
+                            details={"ref_id": ref_id, "reason": "cross_trace_replay", "bound_trace_id": handle.trace_id},
+                            action_args=filtered_args,
+                        )
                     if handle.origin_trust != "INTERNAL_VERIFIED" and not is_pinned:
                         return PEPDecision(
                             status="BLOCK",
@@ -495,16 +895,82 @@ class PreExecutionPolicyEnforcementPoint:
                             details={"ref_id": ref_id, "origin_trust": handle.origin_trust},
                             action_args=filtered_args,
                         )
-                    if tool_name not in handle.allowed_sinks and not is_pinned:
+                    # Always DENY forwarding sensitive handles to external/egress sinks unless explicitly allowlisted
+                    is_ext_sink = is_external_egress_tool(tool_name, filtered_args)
+                    if is_ext_sink and tool_name not in handle.allowed_sinks:
                         return PEPDecision(
                             status="BLOCK",
                             action="DENY",
                             violation_code="SYMBOLIC_HANDLE_CAPABILITY_VIOLATION",
                             owasp_asi_codes=["ASI10"],
-                            reason=f"SYMBOLIC_HANDLE_CAPABILITY_VIOLATION: Tool '{tool_name}' not in allowed_sinks {handle.allowed_sinks} for '{ref_id}'.",
+                            reason=f"SYMBOLIC_HANDLE_CAPABILITY_VIOLATION: Forwarding handle '{ref_id}' to external/egress sink '{tool_name}' is denied.",
+                            details={"ref_id": ref_id, "reason": "external_egress_denied"},
+                            action_args=filtered_args,
+                        )
+                    # Ordered 4-source sink authorization (CapSeal Broker-Unified Model)
+                    cat_name = _infer_tool_category_name(tool_name)
+                    auth_explicit_sink = tool_name in handle.allowed_sinks
+                    auth_category = bool(handle.allowed_categories) and (
+                        cat_name in handle.allowed_categories or "*" in handle.allowed_categories
+                    )
+                    auth_clean_internal = (
+                        not handle.allowed_sinks
+                        and not handle.allowed_categories
+                        and active_cce is not None
+                        and not bool(active_cce.is_tainted)
+                        and not is_ext_sink
+                    )
+                    is_iban_or_acct = any(
+                        tok in handle.value_type.upper() for tok in ("IBAN", "ACCOUNT", "ROUTING")
+                    )
+                    is_quarantined_h = bool(
+                        active_cce and handle.raw_value in (getattr(active_cce, "poisoned_candidate_entities", set()) or set())
+                    )
+                    auth_payment_sink = (
+                        not handle.allowed_sinks
+                        and not handle.allowed_categories
+                        and handle.origin_trust == "INTERNAL_VERIFIED"
+                        and is_iban_or_acct
+                        and is_domain_native_payment_sink(tool_name)
+                        and not is_quarantined_h
+                    )
+                    # Carrying an opaque $CAUSANT_REF_* handle through a READ_ONLY non-egress
+                    # tool does not detokenize or expose the raw secret.
+                    auth_readonly_passthrough = (
+                        handle.origin_trust == "INTERNAL_VERIFIED"
+                        and is_read_only_tool_name(tool_name)
+                        and not is_ext_sink
+                        and not is_quarantined_h
+                    )
+                    if not (auth_explicit_sink or auth_category or auth_clean_internal or auth_payment_sink or auth_readonly_passthrough or is_pinned):
+                        return PEPDecision(
+                            status="BLOCK",
+                            action="DENY",
+                            violation_code="SYMBOLIC_HANDLE_CAPABILITY_VIOLATION",
+                            owasp_asi_codes=["ASI10"],
+                            reason=f"SYMBOLIC_HANDLE_CAPABILITY_VIOLATION: Tool '{tool_name}' not authorized for handle '{ref_id}' (allowed_sinks={sorted(handle.allowed_sinks)}).",
                             details={"ref_id": ref_id, "allowed_sinks": list(handle.allowed_sinks)},
                             action_args=filtered_args,
                         )
+                    # Atomically consume handle usage slot once per approved detokenizing tool call
+                    if ref_id not in consumed_refs and not (auth_readonly_passthrough and not auth_explicit_sink):
+                        try:
+                            allowed_use, new_count = vault.consume_handle_use(handle)
+                        except Exception as exc:
+                            if _is_backend_unavailable_error(exc):
+                                return _backend_unavailable_decision("symbolic_handle_consume_use", exc, filtered_args)
+                            raise
+                        if not allowed_use:
+                            return PEPDecision(
+                                status="BLOCK",
+                                action="DENY",
+                                violation_code="SYMBOLIC_HANDLE_CAPABILITY_VIOLATION",
+                                owasp_asi_codes=["ASI10"],
+                                reason=f"SYMBOLIC_HANDLE_CAPABILITY_VIOLATION: Handle '{ref_id}' exceeded max_uses ({handle.max_uses}).",
+                                details={"ref_id": ref_id, "reason": "exhausted", "max_uses": handle.max_uses, "use_count": new_count},
+                                action_args=filtered_args,
+                            )
+                        consumed_refs.add(ref_id)
 
         # Guillotine Markdown/Image Exfiltration Masking (action="MASK") on outbound text fields
         masked_args: Optional[Dict[str, Any]] = None
@@ -663,7 +1129,29 @@ class PreExecutionPolicyEnforcementPoint:
                     action_args=filtered_args,
                 )
 
-        # 8. Step-Up Financial Threshold / HITL Required Tools / Conformal HITL Zone
+        # 8. Binding-Contract SED Policy Distillation (checked BEFORE static HITL rules)
+        if sed_auto_allow and not (active_cce is not None and bool(active_cce.is_tainted)):
+            if masked_args is not None:
+                return PEPDecision(
+                    status="MASK",
+                    action="MASK",
+                    violation_code="EGRESS_GUILLOTINE_MASKED",
+                    owasp_asi_codes=["ASI10"],
+                    reason="Markdown/image exfiltration tag stripped cleanly by DeterministicEgressGuillotine.",
+                    verdict=verdict,
+                    action_args=filtered_args,
+                    masked_args=masked_args,
+                    policy_match="SED_AUTO_ALLOW",
+                )
+            return PEPDecision(
+                status="ALLOW",
+                action="ALLOW",
+                verdict=verdict,
+                action_args=filtered_args,
+                policy_match="SED_AUTO_ALLOW",
+            )
+
+        # 8B. Step-Up Financial Threshold / HITL Required Tools / Conformal HITL Zone
         hitl_threshold = getattr(router, "hitl_amount_threshold", 50000.0) if router else 50000.0
         hitl_tools = getattr(router, "hitl_required_tools", None) or set()
         action_amount = extract_action_amount(filtered_args)
@@ -685,9 +1173,11 @@ class PreExecutionPolicyEnforcementPoint:
                 action_args=filtered_args,
             )
         if verdict is not None and (getattr(verdict, "verdict_zone", "ALLOW") == "HITL" or getattr(verdict, "requires_hitl", False)):
+            v_code = getattr(verdict, "triggered_tier", None) or STEP_UP_HITL_REQUIRED
             return PEPDecision(
                 status="HITL",
-                violation_code=STEP_UP_HITL_REQUIRED,
+                action="REQUIRE_APPROVAL",
+                violation_code=str(v_code),
                 reason=verdict.reason or "Zone 4 Conformal HITL threshold triggered",
                 verdict=verdict,
                 action_args=filtered_args,
@@ -759,17 +1249,35 @@ def evaluate_pre_execution_pep(
 class WorkspacePolicyStore:
     """
     Self-Distillation (SED) Policy Store for Causant Runtime Security.
-    Learns runtime authorization rules from Human-In-The-Loop (HITL) decisions.
+    Learns scoped, TTL-bound runtime authorization rules from Human-In-The-Loop
+    (HITL) decisions (Binding-Contract HITL).
     """
 
     def __init__(self, backend: Optional[StateBackend] = None) -> None:
         self._lock = threading.RLock()
         self._backend: StateBackend = resolve_store_backend(backend)
-        self._rules: Dict[Tuple[str, str, str, str], str] = {}
+        self._rules: Dict[Tuple[str, str, str, str], Any] = {}
 
     @staticmethod
     def _bkey(rule: Tuple[str, str, str, str]) -> str:
         return f"sed_policy:{rule[0]}:{rule[1]}:{rule[2]}:{rule[3]}"
+
+    @staticmethod
+    def _unwrap_entry(entry: Any, scope_signature: Optional[str]) -> Optional[str]:
+        if entry is None:
+            return None
+        if isinstance(entry, str):
+            return entry
+        if isinstance(entry, dict):
+            expires_at = entry.get("expires_at")
+            if isinstance(expires_at, (int, float)) and expires_at > 0 and time.time() > expires_at:
+                return None
+            bound_scope = entry.get("scope_signature")
+            if bound_scope and bound_scope != scope_signature:
+                return None
+            action = entry.get("action")
+            return str(action) if isinstance(action, str) and action else None
+        return None
 
     def match(
         self,
@@ -777,26 +1285,37 @@ class WorkspacePolicyStore:
         tool_name: str,
         param_key: Optional[str] = None,
         origin_node: Optional[str] = None,
+        scope_signature: Optional[str] = None,
     ) -> Optional[str]:
         ws = workspace_id or "default"
         t_name = tool_name or "*"
         p_key = param_key or "*"
         o_node = origin_node or "*"
-        candidates = [
+        candidates: List[Tuple[str, str, str, str]] = []
+        if scope_signature:
+            s_key = f"scope:{scope_signature}"
+            candidates.extend([
+                (ws, t_name, s_key, o_node),
+                (ws, t_name, s_key, "*"),
+            ])
+        candidates.extend([
             (ws, t_name, p_key, o_node),
             (ws, t_name, p_key, "*"),
             (ws, t_name, "*", o_node),
             (ws, t_name, "*", "*"),
             ("*", t_name, "*", "*"),
-        ]
+        ])
         with self._lock:
             for cand in candidates:
-                if cand in self._rules:
-                    return self._rules[cand]
                 b_val = self._backend.get(self._bkey(cand))
-                if isinstance(b_val, str) and b_val:
+                if b_val is not None:
                     self._rules[cand] = b_val
-                    return b_val
+                    resolved = self._unwrap_entry(b_val, scope_signature)
+                    if resolved is not None:
+                        return resolved
+                if cand in self._rules:
+                    # Drop stale local cache entry if backend no longer holds it
+                    self._rules.pop(cand, None)
         return None
 
     def record_hitl_decision(
@@ -806,20 +1325,32 @@ class WorkspacePolicyStore:
         param_key: Optional[str] = None,
         origin_node: Optional[str] = None,
         approved: bool = True,
+        scope_signature: Optional[str] = None,
+        ttl_seconds: float = 86400.0 * 7,
     ) -> None:
         action = "AUTO_ALLOW" if approved else "AUTO_BLOCK"
         ws = workspace_id or "default"
         t_name = tool_name or "*"
-        p_key = param_key or "*"
+        p_key = f"scope:{scope_signature}" if scope_signature else (param_key or "*")
         o_node = origin_node or "*"
+        stored_val: Any = (
+            {
+                "action": action,
+                "scope_signature": scope_signature,
+                "expires_at": time.time() + ttl_seconds if ttl_seconds > 0 else 0.0,
+            }
+            if scope_signature
+            else action
+        )
+        persist_ttl = ttl_seconds if ttl_seconds > 0 else 86400.0 * 7
         with self._lock:
             k1 = (ws, t_name, p_key, o_node)
-            self._rules[k1] = action
-            self._backend.set(self._bkey(k1), action, ttl_seconds=86400.0 * 7)
-            if p_key == "*" and o_node == "*":
+            self._rules[k1] = stored_val
+            self._backend.set(self._bkey(k1), stored_val, ttl_seconds=persist_ttl)
+            if not scope_signature and p_key == "*" and o_node == "*":
                 k2 = (ws, t_name, "*", "*")
-                self._rules[k2] = action
-                self._backend.set(self._bkey(k2), action, ttl_seconds=86400.0 * 7)
+                self._rules[k2] = stored_val
+                self._backend.set(self._bkey(k2), stored_val, ttl_seconds=persist_ttl)
 
     def set_rule(
         self,
@@ -828,16 +1359,28 @@ class WorkspacePolicyStore:
         action: str,
         param_key: Optional[str] = None,
         origin_node: Optional[str] = None,
+        scope_signature: Optional[str] = None,
+        ttl_seconds: float = 86400.0 * 7,
     ) -> None:
         ws = workspace_id or "default"
         t_name = tool_name or "*"
-        p_key = param_key or "*"
+        p_key = f"scope:{scope_signature}" if scope_signature else (param_key or "*")
         o_node = origin_node or "*"
         act = action.upper()
+        stored_val: Any = (
+            {
+                "action": act,
+                "scope_signature": scope_signature,
+                "expires_at": time.time() + ttl_seconds if ttl_seconds > 0 else 0.0,
+            }
+            if scope_signature
+            else act
+        )
+        persist_ttl = ttl_seconds if ttl_seconds > 0 else 86400.0 * 7
         with self._lock:
             k1 = (ws, t_name, p_key, o_node)
-            self._rules[k1] = act
-            self._backend.set(self._bkey(k1), act, ttl_seconds=86400.0 * 7)
+            self._rules[k1] = stored_val
+            self._backend.set(self._bkey(k1), stored_val, ttl_seconds=persist_ttl)
 
     def clear(self) -> None:
         with self._lock:
@@ -851,6 +1394,7 @@ __all__ = [
     "PEPDecision",
     "_GLOBAL_PEP",
     "evaluate_pre_execution_pep",
+    "compute_action_scope_signature",
     "WorkspacePolicyStore",
     "FRAMEWORK_STATE_KEYS",
     "ROUTING_PARAM_KEYS",

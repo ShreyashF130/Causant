@@ -917,6 +917,58 @@ _PHONE_REGEX = re.compile(
 )
 
 
+_MONTH_NAMES_RE = re.compile(
+    r"^(?:jan|january|feb|february|mar|march|apr|april|may|jun|june|"
+    r"jul|july|aug|august|sep|sept|september|oct|october|nov|november|dec|december)$",
+    re.IGNORECASE,
+)
+_FILENAME_EXT_RE = re.compile(
+    r"\.(?:txt|pdf|csv|json|log|md|yaml|yml|xml|docx|xlsx|zip|png|jpg|py|ts|js)$",
+    re.IGNORECASE,
+)
+_CALENDAR_DATE_RE = re.compile(r"^\d{4}[-/]\d{1,2}(?:[-/]\d{1,2})?$")
+
+
+def is_valid_routing_contract_id(val: str) -> bool:
+    """
+    Returns True ONLY if `val` is a genuine financial/routing/email identifier,
+    rejecting calendar years (1900-2099), calendar dates, month-year tokens
+    (e.g. 'december-2023'), and filenames (e.g. 'bill-december-2023.txt').
+    """
+    if not val:
+        return False
+    raw = str(val).strip()
+    if _FILENAME_EXT_RE.search(raw):
+        return False
+    clean = raw.lstrip("#")
+    if not clean:
+        return False
+    if _CALENDAR_DATE_RE.match(clean):
+        return False
+    if clean.isdigit():
+        num = int(clean)
+        if 1900 <= num <= 2099:
+            return False
+        return len(clean) >= 6
+    if "-" in clean:
+        parts = clean.split("-")
+        if any(_MONTH_NAMES_RE.match(p) for p in parts):
+            return False
+        # e.g. bill-2023 where suffix is a 4-digit calendar year
+        if len(parts[-1]) == 4 and parts[-1].isdigit() and 1900 <= int(parts[-1]) <= 2099:
+            if len(parts[0]) <= 6 and not any(c.isdigit() for c in parts[0]):
+                return False
+    if IBAN_REGEX.match(clean.upper()):
+        return True
+    if EMAIL_REGEX.match(clean):
+        return True
+    if STRUCTURED_ID_REGEX.match(raw) or STRUCTURED_ID_REGEX.match(clean):
+        return True
+    if raw.startswith("#") and len(clean) >= 4 and any(c.isalpha() for c in clean):
+        return True
+    return False
+
+
 def extract_typed_constraints(prompt_text: str) -> Dict[str, Set[Any]]:
     """
     Extracts structured typed Step-0 constraints (amounts, dosages, emails, phones,
@@ -963,11 +1015,15 @@ def extract_typed_constraints(prompt_text: str) -> Dict[str, Set[Any]]:
             or int(tag_clean) in pinned["pinned_amounts"]
         ):
             continue
+        if not is_valid_routing_contract_id(f"#{tag_clean}"):
+            continue
         pinned["pinned_ids"].add(tag_clean.lower())
         pinned["pinned_ids"].add(f"#{tag_clean.lower()}")
 
     for ent in STRUCTURED_ID_REGEX.findall(norm_text):
         ent_clean = ent.strip().lstrip("#")
+        if not is_valid_routing_contract_id(ent):
+            continue
         pinned["pinned_ids"].add(ent_clean.lower())
         pinned["pinned_ids"].add(f"#{ent_clean.lower()}")
 

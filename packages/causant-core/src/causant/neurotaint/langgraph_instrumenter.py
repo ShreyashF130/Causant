@@ -781,6 +781,13 @@ def protect_langgraph(
                 ("causant.state.dcpg_store", "SessionTaint"),
                 ("causant.state.dcpg_store", "CausantContextEnvelope"),
             ])
+        if cp and not getattr(cp, "_causant_mem_guarded", False):
+            from causant.memory.memory_guard import MemoryGovernanceGuard, wrap_checkpointer_with_memory_guard
+            wrap_checkpointer_with_memory_guard(
+                cp,
+                MemoryGovernanceGuard(backend=getattr(active_router, "state_backend", None)),
+                workspace_id=str(getattr(active_router, "workspace_id", "default") or "default"),
+            )
     except Exception:
         pass
 

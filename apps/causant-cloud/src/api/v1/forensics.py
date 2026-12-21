@@ -1050,7 +1050,13 @@ async def _authorize_forensics_request(
         api_key = request.headers.get("x-causant-api-key") or request.headers.get("x-api-key")
         auth_header = request.headers.get("authorization", "")
         if api_key or auth_header.startswith("Bearer cau_") or auth_header.startswith("Bearer csnt_"):
-            key_ws, _ = await verify_causant_api_key(request=request, conn=conn)
+            eff_key = api_key or auth_header[7:].strip()
+            key_ws, _ = await verify_causant_api_key(
+                request=request,
+                x_causant_api_key=eff_key,
+                x_api_key=eff_key,
+                conn=conn,
+            )
             return key_ws
         await verify_supabase_jwt(request)
 

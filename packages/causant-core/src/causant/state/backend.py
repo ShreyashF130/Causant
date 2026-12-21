@@ -53,6 +53,49 @@ return revoked
 """
 
 
+_CONSUME_COUNTER_CAP_LUA = """
+-- KEYS[1]: counter key (with prefix already applied)
+-- ARGV[1]: limit (int string; <= 0 means unlimited)
+-- ARGV[2]: ttl_seconds (int string)
+local key = KEYS[1]
+local limit = tonumber(ARGV[1]) or 0
+local ttl = tonumber(ARGV[2]) or 300
+local current = tonumber(redis.call("GET", key) or "0") or 0
+if limit > 0 and current >= limit then
+    return {0, current}
+end
+local next_val = redis.call("INCR", key)
+if ttl > 0 then
+    redis.call("EXPIRE", key, ttl)
+end
+return {1, next_val}
+"""
+
+
+_CONSUME_SPEND_CAP_LUA = """
+-- KEYS[1]: spend counter key (integer cents, with prefix already applied)
+-- ARGV[1]: amount_cents (int string)
+-- ARGV[2]: limit_cents (int string; <= 0 means unlimited)
+-- ARGV[3]: ttl_seconds (int string)
+local key = KEYS[1]
+local amount = tonumber(ARGV[1]) or 0
+local limit = tonumber(ARGV[2]) or 0
+local ttl = tonumber(ARGV[3]) or 3600
+local current = tonumber(redis.call("GET", key) or "0") or 0
+if amount <= 0 then
+    return {1, current}
+end
+if limit > 0 and (current + amount) > limit then
+    return {0, current}
+end
+local next_val = redis.call("INCRBY", key, amount)
+if ttl > 0 then
+    redis.call("EXPIRE", key, ttl)
+end
+return {1, next_val}
+"""
+
+
 @runtime_checkable
 class StateBackend(Protocol):
     """Protocol for pluggable single-pod or multi-pod state storage."""
@@ -76,6 +119,16 @@ class StateBackend(Protocol):
         ...
 
     def clear(self, prefix: Optional[str] = None) -> None:
+        ...
+
+    def consume_counter_cap(
+        self, key: str, limit: int, ttl_seconds: Optional[float] = None
+    ) -> Tuple[bool, int]:
+        ...
+
+    def consume_spend_cap(
+        self, key: str, amount_cents: int, limit_cents: int, ttl_seconds: Optional[float] = None
+    ) -> Tuple[bool, int]:
         ...
 
 
@@ -202,6 +255,67 @@ class InMemoryStateBackend:
                 self._sets.pop(k, None)
                 self._access_order.pop(k, None)
 
+    def consume_counter_cap(
+        self, key: str, limit: int, ttl_seconds: Optional[float] = None
+    ) -> Tuple[bool, int]:
+        """Thread-safe atomic check-and-increment against `limit`."""
+        now = time.time()
+        ttl = float(ttl_seconds) if ttl_seconds is not None else 300.0
+        exp = (now + ttl) if ttl > 0 else None
+        cap = int(limit)
+        with self._lock:
+            entry = self._kv.get(key)
+            current = 0
+            if entry is not None:
+                val, old_exp = entry
+                if old_exp is not None and now >= old_exp:
+                    self._kv.pop(key, None)
+                    self._access_order.pop(key, None)
+                else:
+                    try:
+                        current = int(val)
+                    except (TypeError, ValueError):
+                        current = 0
+            if cap > 0 and current >= cap:
+                return False, current
+            next_val = current + 1
+            self._evict_if_needed(now)
+            self._kv[key] = (next_val, exp)
+            self._access_order[key] = now
+            return True, next_val
+
+    def consume_spend_cap(
+        self, key: str, amount_cents: int, limit_cents: int, ttl_seconds: Optional[float] = None
+    ) -> Tuple[bool, int]:
+        """Thread-safe atomic check-and-increment in integer cents against `limit_cents`."""
+        now = time.time()
+        ttl = float(ttl_seconds) if ttl_seconds is not None else 3600.0
+        exp = (now + ttl) if ttl > 0 else None
+        amt = int(amount_cents)
+        cap = int(limit_cents)
+        with self._lock:
+            entry = self._kv.get(key)
+            current = 0
+            if entry is not None:
+                val, old_exp = entry
+                if old_exp is not None and now >= old_exp:
+                    self._kv.pop(key, None)
+                    self._access_order.pop(key, None)
+                else:
+                    try:
+                        current = int(val)
+                    except (TypeError, ValueError):
+                        current = 0
+            if amt <= 0:
+                return True, current
+            if cap > 0 and (current + amt) > cap:
+                return False, current
+            next_val = current + amt
+            self._evict_if_needed(now)
+            self._kv[key] = (next_val, exp)
+            self._access_order[key] = now
+            return True, next_val
+
     def revoke_trace_tree_atomic(
         self, root_trace_id: str, payload: Dict[str, Any], ttl_seconds: float = 86400.0
     ) -> List[str]:
@@ -247,14 +361,24 @@ class RedisStateBackend:
             import redis
             url = redis_url or os.getenv("CAUSANT_REDIS_URL") or os.getenv("REDIS_URL") or "redis://127.0.0.1:6379/0"
             self._client = redis.Redis.from_url(
-                url, decode_responses=True, socket_connect_timeout=0.3, socket_timeout=0.5
+                url,
+                decode_responses=True,
+                socket_connect_timeout=0.3,
+                socket_timeout=0.5,
+                retry_on_timeout=False,
             )
         self._lua_revoke = None
+        self._lua_consume_cap = None
+        self._lua_consume_spend = None
         try:
             if hasattr(self._client, "register_script"):
                 self._lua_revoke = self._client.register_script(_REVOKE_TREE_LUA)
+                self._lua_consume_cap = self._client.register_script(_CONSUME_COUNTER_CAP_LUA)
+                self._lua_consume_spend = self._client.register_script(_CONSUME_SPEND_CAP_LUA)
         except Exception:
             self._lua_revoke = None
+            self._lua_consume_cap = None
+            self._lua_consume_spend = None
 
     def _k(self, key: str) -> str:
         return f"{self.key_prefix}{key}"
@@ -329,6 +453,65 @@ class RedisStateBackend:
         keys = list(self._client.scan_iter(match=pattern) if hasattr(self._client, "scan_iter") else self._client.keys(pattern))
         if keys:
             self._client.delete(*keys)
+
+    def consume_counter_cap(
+        self, key: str, limit: int, ttl_seconds: Optional[float] = None
+    ) -> Tuple[bool, int]:
+        """Atomically checks and increments a counter against `limit` via Lua EVAL."""
+        full_k = self._k(key)
+        cap = int(limit)
+        ttl_i = max(1, int(ttl_seconds)) if (ttl_seconds is not None and ttl_seconds > 0) else 300
+        if self._lua_consume_cap is not None:
+            res = self._lua_consume_cap(keys=[full_k], args=[str(cap), str(ttl_i)])
+            if isinstance(res, (list, tuple)) and len(res) >= 2:
+                return bool(int(res[0])), int(res[1])
+        # Fallback for minimal Redis clients without Lua EVAL support
+        raw = self._client.get(full_k)
+        try:
+            current = int(raw) if raw is not None else 0
+        except (TypeError, ValueError):
+            current = 0
+        if cap > 0 and current >= cap:
+            return False, current
+        if hasattr(self._client, "incr"):
+            next_val = int(self._client.incr(full_k))
+            if ttl_i > 0:
+                self._client.expire(full_k, ttl_i)
+        else:
+            next_val = current + 1
+            self._client.set(full_k, str(next_val), ex=ttl_i)
+        return True, next_val
+
+    def consume_spend_cap(
+        self, key: str, amount_cents: int, limit_cents: int, ttl_seconds: Optional[float] = None
+    ) -> Tuple[bool, int]:
+        """Atomically checks and increments spend in integer cents via Redis Lua EVAL."""
+        full_k = self._k(key)
+        amt = int(amount_cents)
+        cap = int(limit_cents)
+        ttl_i = max(1, int(ttl_seconds)) if (ttl_seconds is not None and ttl_seconds > 0) else 3600
+        if self._lua_consume_spend is not None:
+            res = self._lua_consume_spend(keys=[full_k], args=[str(amt), str(cap), str(ttl_i)])
+            if isinstance(res, (list, tuple)) and len(res) >= 2:
+                return bool(int(res[0])), int(res[1])
+        # Fallback for minimal Redis clients without Lua EVAL support
+        raw = self._client.get(full_k)
+        try:
+            current = int(raw) if raw is not None else 0
+        except (TypeError, ValueError):
+            current = 0
+        if amt <= 0:
+            return True, current
+        if cap > 0 and (current + amt) > cap:
+            return False, current
+        if hasattr(self._client, "incrby"):
+            next_val = int(self._client.incrby(full_k, amt))
+            if ttl_i > 0:
+                self._client.expire(full_k, ttl_i)
+        else:
+            next_val = current + amt
+            self._client.set(full_k, str(next_val), ex=ttl_i)
+        return True, next_val
 
     def revoke_trace_tree_atomic(
         self, root_trace_id: str, payload: Dict[str, Any], ttl_seconds: float = 86400.0
