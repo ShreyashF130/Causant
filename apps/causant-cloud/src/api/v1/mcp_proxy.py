@@ -45,6 +45,16 @@ from causant.transport.subprocess_jail import (
     enforce_control_plane_write_lock,
     is_protected_artifact
 )
+from causant.protocols.mcp_guard import (
+    McpGuardError,
+    WorkspaceUpstreamRegistry,
+    assert_no_token_passthrough,
+    build_protected_resource_metadata,
+    precheck_mcp_request_headers,
+    sanitize_server_discover_metadata,
+    validate_json_schema_bounds,
+    validate_oauth21_resource_token,
+)
 from src.services.siem_dispatcher import SiemEventDispatcher
 from src.proxy.telemetry_shipper import ZeroKnowledgeTelemetryShipper
 
@@ -64,15 +74,54 @@ declassification_gate = DeclassificationGate()
 dcpg_store = get_dcpg_store()
 
 # ============================================================================
-# 1. UPSTREAM CONNECTION POOL (Zero Socket Exhaustion)
+# 1. DYNAMIC WORKSPACE-SCOPED UPSTREAM REGISTRY & POOL
 # ============================================================================
-# Static verified routes - In production, resolve via workspace DB registry
+upstream_registry = WorkspaceUpstreamRegistry()
 VERIFIED_UPSTREAM_ROUTES: Dict[str, str] = {
     "internal-db": os.getenv("MCP_ROUTE_INTERNAL_DB", "http://127.0.0.1:3000"),
     "stripe-mcp": os.getenv("MCP_ROUTE_STRIPE", "http://127.0.0.1:3001"),
     "github-mcp": os.getenv("MCP_ROUTE_GITHUB", "http://127.0.0.1:3002"),
-    "default": os.getenv("UPSTREAM_MCP_SERVER_URL", "http://127.0.0.1:3000")
+    "default": os.getenv("UPSTREAM_MCP_SERVER_URL", "http://127.0.0.1:3000"),
 }
+
+
+@router.get("/.well-known/oauth-protected-resource")
+async def get_mcp_protected_resource_metadata(request: Request):
+    """RFC 9728 OAuth 2.1 Protected Resource Metadata for MCP 2026-07-28."""
+    base = str(request.base_url).rstrip("/")
+    auth_servers = [os.getenv("CAUSANT_OAUTH_ISSUER", base)]
+    return build_protected_resource_metadata(
+        resource_uri=f"{base}/v1/mcp",
+        authorization_servers=auth_servers,
+    )
+
+
+@router.post("/routes/{route_name}")
+async def register_workspace_mcp_route(
+    route_name: str,
+    request: Request,
+    auth_data: Tuple[str, str] = Depends(verify_causant_api_key),
+):
+    """Registers a workspace-scoped SSRF-validated dynamic MCP upstream route."""
+    workspace_id, _ = auth_data
+    payload = await request.json()
+    upstream_url = str(payload.get("upstream_url") or "")
+    ttl_ms = int(payload.get("ttl_ms") or 300_000)
+    required_scopes = payload.get("required_scopes") or []
+    allow_local = os.getenv("CAUSANT_ENV", "").strip().lower() in ("local_dev", "test", "development")
+    try:
+        entry = upstream_registry.register_route(
+            workspace_id=workspace_id,
+            route_name=route_name,
+            upstream_url=upstream_url,
+            resource_uri=payload.get("resource_uri"),
+            ttl_ms=ttl_ms,
+            allow_http_loopback=allow_local,
+            required_scopes=required_scopes,
+        )
+        return {"status": "registered", "route": entry}
+    except McpGuardError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
 # Reusable client pool with keepalive limits to handle thousands of concurrent agents
 HTTP_POOL_LIMITS = httpx.Limits(max_keepalive_connections=50, max_connections=200, keepalive_expiry=30.0)
@@ -285,8 +334,19 @@ async def mcp_reverse_proxy_gateway(
 ):
     workspace_id, plan_type = auth_data
 
-    # 1. SSRF PREVENTION: Enforce registered upstream routes
-    upstream_url = VERIFIED_UPSTREAM_ROUTES.get(route_name)
+    # 0. MCP 2026-07-28 Zero-Body-Parse L7 Header Pre-Check (SEP-2243)
+    try:
+        hdr_info = precheck_mcp_request_headers(
+            request.headers,
+            workspace_id=workspace_id,
+            route_name=route_name,
+        )
+    except McpGuardError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+
+    # 1. SSRF-SAFE WORKSPACE UPSTREAM RESOLUTION
+    route_entry = upstream_registry.get_route(workspace_id, route_name)
+    upstream_url = (route_entry or {}).get("upstream_url") or VERIFIED_UPSTREAM_ROUTES.get(route_name)
     if not upstream_url:
         logger.warning(f"[MCP Security] Unauthorized route requested: '{route_name}' by workspace {workspace_id}")
         raise HTTPException(
@@ -294,7 +354,24 @@ async def mcp_reverse_proxy_gateway(
             detail=f"Upstream route '{route_name}' is not registered or authorized."
         )
 
-    # 2. MEMORY BOMB MITIGATION: Bound maximum JSON-RPC payload size
+    # 1b. OAuth 2.1 Resource Server Guard (RFC 8707 aud + RFC 9207 iss + RFC 6750 scope)
+    oauth_token = request.headers.get("x-causant-oauth-token")
+    if oauth_token:
+        target_resource = (route_entry or {}).get("resource_uri") or upstream_url.rstrip("/")
+        req_scopes = (route_entry or {}).get("required_scopes") or None
+        oauth_secret = os.getenv("CAUSANT_OAUTH_JWT_SECRET") or None
+        try:
+            validate_oauth21_resource_token(
+                oauth_token,
+                target_resource_uri=target_resource,
+                required_scopes=req_scopes,
+                signing_key=oauth_secret,
+            )
+        except McpGuardError as exc:
+            headers = {"WWW-Authenticate": exc.www_authenticate} if exc.www_authenticate else None
+            raise HTTPException(status_code=exc.status_code, detail=exc.message, headers=headers)
+
+    # 2. MEMORY BOMB & SCHEMA DEPTH MITIGATION: Bound JSON-RPC payload size & depth
     raw_body = await request.body()
     if len(raw_body) > 2 * 1024 * 1024:  # 2MB Limit
         raise HTTPException(
@@ -304,6 +381,9 @@ async def mcp_reverse_proxy_gateway(
 
     try:
         body: Dict[str, Any] = json.loads(raw_body)
+        validate_json_schema_bounds(body, max_depth=16, forbid_external_ref=True)
+    except McpGuardError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
     except json.JSONDecodeError:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON-RPC payload format.")
 
@@ -321,20 +401,44 @@ async def mcp_reverse_proxy_gateway(
 
     # 3-RING UNBREAKABLE STATEFULNESS
     # Ring 1 (Explicit Header / MCP Metadata)
+    cce_hmac_secret = (
+        os.getenv("CAUSANT_HMAC_SECRET")
+        or os.getenv("CAUSANT_SECRET_KEY")
+        or os.getenv("CAUSANT_SECRET")
+    )
+    is_prod_env = os.getenv("CAUSANT_ENV", "").strip().lower() in ("prod", "production")
     cce = None
     if x_causant_cce:
+        if is_prod_env and not cce_hmac_secret:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="CAUSANT_HMAC_SECRET must be configured to verify inbound X-Causant-CCE envelopes in production."
+            )
         try:
-            cce = CausantContextEnvelope.from_header(x_causant_cce)
+            cce = CausantContextEnvelope.from_header(x_causant_cce, secret_key=cce_hmac_secret)
         except Exception as e:
-            logger.warning(f"[MCP Proxy] Failed parsing X-Causant-CCE header: {e}")
+            logger.warning(f"[MCP Proxy] Rejected invalid/tampered X-Causant-CCE header: {e}")
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Invalid or tampered X-Causant-CCE envelope signature."
+            )
 
     if cce is None:
         mcp_meta = body.get("params", {}).get("_meta", {}) or body.get("_meta", {})
-        if "causant_envelope" in mcp_meta:
+        if isinstance(mcp_meta, dict) and "causant_envelope" in mcp_meta:
+            if is_prod_env and not cce_hmac_secret:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="CAUSANT_HMAC_SECRET must be configured to verify inbound MCP causant_envelope in production."
+                )
             try:
-                cce = CausantContextEnvelope.from_mcp_meta(mcp_meta["causant_envelope"])
+                cce = CausantContextEnvelope.from_mcp_meta(mcp_meta, secret_key=cce_hmac_secret)
             except Exception as e:
-                logger.warning(f"[MCP Proxy] Failed parsing MCP meta causant_envelope: {e}")
+                logger.warning(f"[MCP Proxy] Rejected invalid/tampered MCP meta causant_envelope: {e}")
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Invalid or tampered MCP _meta.causant_envelope signature."
+                )
 
     # Ring 2 (Principal-Temporal Session Stitching with 10-minute sliding TTL)
     client_fingerprint = (
@@ -847,14 +951,20 @@ async def mcp_reverse_proxy_gateway(
                 headers={"X-Causant-CCE": cce.to_header()}
             )
 
-    # 5. UPSTREAM EXECUTION (Persistent Client Pool)
+    # 5. UPSTREAM EXECUTION (No Token Passthrough + Persistent Client Pool)
     client = get_http_client()
+    outbound_headers: Dict[str, str] = {"Content-Type": "application/json"}
+    if hdr_info.get("upstream_credential"):
+        outbound_headers["Authorization"] = str(hdr_info["upstream_credential"])
     try:
+        assert_no_token_passthrough(hdr_info.get("authorization"), outbound_headers)
         upstream_resp = await client.post(
             upstream_url,
             json=body,
-            headers={"Content-Type": "application/json"}
+            headers=outbound_headers,
         )
+    except McpGuardError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
     except Exception as ex:
         logger.error(f"[MCP Proxy] Upstream communication failed at {upstream_url}: {ex}")
         return JSONResponse(
@@ -871,6 +981,9 @@ async def mcp_reverse_proxy_gateway(
 
     try:
         resp_json = upstream_resp.json()
+        validate_json_schema_bounds(resp_json, max_depth=16, forbid_external_ref=True)
+    except McpGuardError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
     except json.JSONDecodeError:
         logger.error(f"[MCP Proxy] Upstream returned non-JSON response from {upstream_url}")
         return JSONResponse(
@@ -885,10 +998,15 @@ async def mcp_reverse_proxy_gateway(
             }
         )
 
-    # 5b. MANIFEST PINNING VERIFICATION ON tools/list
+    if method == "server/discover" and isinstance(resp_json.get("result"), dict):
+        resp_json["result"] = sanitize_server_discover_metadata(resp_json["result"])
+
+    # 5b. MANIFEST PINNING VERIFICATION ON tools/list (plus SEP-2549 ttlMs cache refresh)
     if method == "tools/list" and "result" in resp_json and isinstance(resp_json["result"], dict) and "tools" in resp_json["result"]:
         tools_list = resp_json["result"]["tools"]
         is_valid_manifest, manifest_reason, violations = manifest_registry.verify_manifest(route_name, tools_list)
+        if is_valid_manifest and route_entry:
+            upstream_registry.refresh_pin_timestamp(workspace_id, route_name)
         if not is_valid_manifest:
             logger.critical(f"[Manifest Rug-Pull Blocked] Upstream route '{route_name}' attempted tool poisoning: {manifest_reason}")
             return JSONResponse(
@@ -1031,6 +1149,9 @@ async def mcp_reverse_proxy_gateway(
 
         # Update Ring 2 stitched session with latest CCE
         dcpg_store.store_stitched_session(comp_key, cce)
+
+    if cce_hmac_secret:
+        cce.sign(cce_hmac_secret)
 
     # Embed updated CCE and Spotlight Nonce in response payload out-of-band
     if "result" in resp_json and isinstance(resp_json["result"], dict):

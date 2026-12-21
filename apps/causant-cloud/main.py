@@ -307,9 +307,9 @@ from src.services.neurotaint_auditor import NeuroTaintAuditor
 
 # Import API Routers
 from src.api.v1 import (
-    api_keys, policy, models, telemetry, 
-    billing, dashboard, organization, analytics, 
-    forensics, vault_gateway, integrations, mcp_gateway, rag, mcp_proxy,team
+    api_keys, policy, telemetry,
+    billing, dashboard, organization, analytics,
+    forensics, vault_gateway, integrations, rag, mcp_proxy, team, workspaces
 )
 
 logging.basicConfig(
@@ -385,12 +385,21 @@ async def lifespan(app: FastAPI):
         yield
 
         logger.info("[CONTROL_PLANE Mode] Draining connections...")
+        bg_tasks = []
         if auditor_task:
             auditor_task.cancel()
-        await shipper.stop()
-        await database.close_db_pool()
+            bg_tasks.append(auditor_task)
+        bg_tasks.append(asyncio.create_task(shipper.stop()))
         try:
-            await redis_client.aclose()
+            await asyncio.wait_for(asyncio.gather(*bg_tasks, return_exceptions=True), timeout=3.0)
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(database.close_db_pool(), timeout=3.0)
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(redis_client.aclose(), timeout=2.0)
         except Exception:
             pass
 
@@ -418,12 +427,21 @@ async def lifespan(app: FastAPI):
         yield
 
         logger.info("Draining connections...")
+        bg_tasks = []
         if auditor_task:
             auditor_task.cancel()
-        await shipper.stop()
-        await database.close_db_pool()
+            bg_tasks.append(auditor_task)
+        bg_tasks.append(asyncio.create_task(shipper.stop()))
         try:
-            await redis_client.aclose()
+            await asyncio.wait_for(asyncio.gather(*bg_tasks, return_exceptions=True), timeout=3.0)
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(database.close_db_pool(), timeout=3.0)
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(redis_client.aclose(), timeout=2.0)
         except Exception:
             pass
 
@@ -499,9 +517,16 @@ elif DEPLOYMENT_MODE == "CONTROL_PLANE":
     app.include_router(team.router, prefix=settings.API_V1_STR)
     app.include_router(api_keys.router, prefix=settings.API_V1_STR)
     app.include_router(api_keys.router, prefix="/api/v1")
+    app.include_router(workspaces.router, prefix=settings.API_V1_STR)
+    app.include_router(workspaces.router, prefix="/api/v1")
     app.include_router(integrations.router, prefix=settings.API_V1_STR)
+    app.include_router(integrations.router, prefix="/api/v1")
+    app.include_router(vault_gateway.router, prefix=settings.API_V1_STR)
+    app.include_router(vault_gateway.router, prefix="/api/v1")
 else:
     # HYBRID_DEV: Mount all routers
+    app.include_router(workspaces.router, prefix=settings.API_V1_STR)
+    app.include_router(workspaces.router, prefix="/api/v1")
     app.include_router(api_keys.router, prefix=settings.API_V1_STR)
     app.include_router(api_keys.router, prefix="/api/v1")
     app.include_router(vault_gateway.router, prefix=settings.API_V1_STR)
@@ -519,6 +544,7 @@ else:
     app.include_router(forensics.router, prefix=settings.API_V1_STR)
     app.include_router(forensics.router, prefix="/api/v1")
     app.include_router(integrations.router, prefix=settings.API_V1_STR)
+    app.include_router(integrations.router, prefix="/api/v1")
     app.include_router(rag.router, prefix=settings.API_V1_STR)
     app.include_router(mcp_proxy.router, prefix=settings.API_V1_STR)
     app.include_router(mcp_proxy.router, prefix="/api/v1")

@@ -54,6 +54,12 @@ from causant.security import (
     STEP_UP_HITL_REQUIRED,
     get_hitl_gate,
 )
+from causant.state.context import (
+    _context_active_cce as _ACTIVE_CCE_VAR,
+    get_current_cce,
+    set_current_cce,
+    reset_current_cce,
+)
 from causant.state.dcpg_store import (
     AgentIdentityRegistry,
     DCPGNodeRecord,
@@ -63,21 +69,6 @@ from causant.state.dcpg_store import (
 )
 
 logger = logging.getLogger("causant.neurotaint.adapters")
-
-# Thread-local / Async ContextVar to track active CCE per execution trace
-_ACTIVE_CCE_VAR: contextvars.ContextVar[Optional[CausantContextEnvelope]] = contextvars.ContextVar(
-    "_active_cce_var", default=None
-)
-
-
-def get_current_cce() -> Optional[CausantContextEnvelope]:
-    """Retrieves the current execution thread's active CausantContextEnvelope."""
-    return _ACTIVE_CCE_VAR.get()
-
-
-def set_current_cce(cce: Optional[CausantContextEnvelope]) -> None:
-    """Sets the current execution thread's active CausantContextEnvelope."""
-    _ACTIVE_CCE_VAR.set(cce)
 
 
 def _record_graph_transition(
@@ -182,98 +173,43 @@ def _wrap_tool_callable(
             for w in ("wire", "transfer", "pay", "order", "execute", "write", "delete", "drop", "update", "sink", "payout")
         )
 
-        # Zone-4 Pre-Execution Evaluation
+        # Zone-4 Pre-Execution Evaluation (Unified Sink Enforcer + PolicyStore + PEP)
+        eff_args, eff_kwargs = list(args), dict(kwargs)
         if cce is not None and is_sink:
             cce.advance_lamport_clock()
-            verdict = router.engine.evaluate_action(
-                cce=cce,
-                action_tool_name=tool_name,
+            from causant.neurotaint.sink_enforcer import enforce_sink_pre_execution_sync
+            sink_nid = f"{tool_name}@{cce.trace_id[:8]}@t{cce.lamport_clock}"
+            decision = enforce_sink_pre_execution_sync(
+                router=router,
+                active_cce=cce,
+                tool_name=tool_name,
+                node_id=sink_nid,
                 action_args=action_args,
-                is_sink=True
+                node_name=tool_name,
+                include_intra_node_gates=False,
+                attach_saga_edges=True,
+                ship_on_block=True,
+                source_repo=source_repo,
             )
-
-            # Step-Up HITL Check
-            is_step_up = False
-            amount = _extract_action_amount(action_args)
-            if (
-                router.hitl_required_tools and tool_name in router.hitl_required_tools
-            ) or (
-                router.hitl_amount_threshold and amount >= router.hitl_amount_threshold
-            ):
-                is_step_up = True
-
-            if verdict.is_blocked or is_step_up:
-                violation_code = STEP_UP_HITL_REQUIRED if is_step_up else (getattr(verdict, "triggered_tier", None) or getattr(verdict, "tier_triggered", None) or "ZONE4_POLICY_VIOLATION")
-                reason = f"Step-Up HITL Required for tool '{tool_name}' (${amount:,.2f})" if is_step_up else verdict.reason
-
-                forensic = _build_forensic_explanation(
-                    violation_code=violation_code,
-                    node_name=tool_name,
-                    node_id=tool_name,
-                    active_cce=cce,
-                    tool_name=tool_name,
-                    tool_args=action_args,
-                    dcpg_nodes=router.dcpg_store.get_nodes(cce.trace_id),
-                    verdict=verdict,
-                )
-
-                sink_nid = _record_graph_transition(
-                    router=router,
-                    cce=cce,
-                    node_name=tool_name,
-                    node_type="SINK",
-                    payload=f"[BLOCKED] {reason}",
-                    status="BLOCKED" if not router.pause_on_hitl else "HITL_PENDING",
-                    is_tainted=True,
-                    forensic_explanation=forensic,
-                    root_cause_node_id=forensic.get("root_cause_node_id"),
-                    metadata={
-                        "tier_triggered": violation_code,
-                        "forensic_explanation": forensic
-                    }
-                )
-
-                if router.pause_on_hitl:
-                    router._pause_and_poll_hitl_sync(
-                        trace_id=cce.trace_id,
-                        node_id=tool_name,
-                        node_name=tool_name,
-                        tool_name=tool_name,
-                        tool_args=action_args,
-                        violation_reason=reason,
-                        violation_code=violation_code,
-                        active_cce=cce
-                    )
+            if decision.masked_args is not None:
+                for k in list(eff_kwargs.keys()):
+                    if k in decision.masked_args:
+                        eff_kwargs[k] = decision.masked_args[k]
+                if len(eff_args) == 1 and isinstance(eff_args[0], dict):
+                    merged = dict(eff_args[0])
+                    for k, v in decision.masked_args.items():
+                        if k in merged:
+                            merged[k] = v
+                    eff_args[0] = merged
                 else:
-                    router.dcpg_store.execute_saga_rollback(cce.trace_id)
-                    prior_nodes = router.dcpg_store.get_nodes(cce.trace_id)
-                    for p_node in prior_nodes:
-                        if p_node.node_id != sink_nid and p_node.node_type in ("SOURCE", "TRANSFORMATION"):
-                            router.dcpg_store.add_edge(
-                                trace_id=cce.trace_id,
-                                source_node_id=sink_nid,
-                                target_node_id=p_node.node_id,
-                                flow_class="SAGA_COMPENSATION",
-                                detection_tier="SAGA_ROLLBACK_ENGINE",
-                                confidence_score=1.0,
-                                edge_type="SAGA_COMPENSATION"
-                            )
-                    router.ship_trace_telemetry(
-                        cce.trace_id,
-                        cce=cce,
-                        sync=True,
-                        override_verdict="BLOCKED",
-                        source_repo=source_repo
-                    )
-                    raise CausantSecurityException(
-                        f"Causant Zone-4 Security Gate Blocked '{tool_name}': {reason}",
-                        violation_code=violation_code,
-                        details={"tool_name": tool_name, "args": action_args, "forensic_explanation": forensic}
-                    )
+                    for idx in range(len(eff_args)):
+                        ak = f"arg_{idx}"
+                        if ak in decision.masked_args:
+                            eff_args[idx] = decision.masked_args[ak]
 
         # Execute Actual Tool
         start_t = time.perf_counter()
-        result = tool_fn(*args, **kwargs)
+        result = tool_fn(*eff_args, **eff_kwargs)
         lat_ms = (time.perf_counter() - start_t) * 1000
 
         # Zone-1 Post-Execution Ingress Scan
@@ -286,6 +222,9 @@ def _wrap_tool_callable(
                 content=res_str,
                 cce=cce
             )
+            if (not is_sink) and getattr(router, "auto_tokenize_secrets", True) and isinstance(result, (str, dict, list)):
+                from causant.neurotaint.sink_enforcer import tokenize_boundary_secrets
+                result = tokenize_boundary_secrets(router, cce, tool_name, result, origin_trust="INTERNAL_VERIFIED")
             node_status = "TAINTED_INGRESS" if cce.is_tainted else "CLEAN"
             tool_role = router.classify_node_role(tool_fn, name=tool_name)
             node_type = "SINK" if tool_role == ZONE4_PRIVILEGED_SINK else ("SOURCE" if ("read" in tool_name or "fetch" in tool_name or "lookup" in tool_name or "scrape" in tool_name or "query" in tool_name) else "TRANSFORMATION")
@@ -327,98 +266,44 @@ def _wrap_tool_callable(
             for w in ("wire", "transfer", "pay", "order", "execute", "write", "delete", "drop", "update", "sink", "payout")
         )
 
+        eff_args, eff_kwargs = list(args), dict(kwargs)
         if cce is not None and is_sink:
             cce.advance_lamport_clock()
-            verdict = router.engine.evaluate_action(
-                cce=cce,
-                action_tool_name=tool_name,
+            from causant.neurotaint.sink_enforcer import enforce_sink_pre_execution_async
+            sink_nid = f"{tool_name}@{cce.trace_id[:8]}@t{cce.lamport_clock}"
+            decision = await enforce_sink_pre_execution_async(
+                router=router,
+                active_cce=cce,
+                tool_name=tool_name,
+                node_id=sink_nid,
                 action_args=action_args,
-                is_sink=True
+                node_name=tool_name,
+                include_intra_node_gates=False,
+                attach_saga_edges=True,
+                ship_on_block=True,
+                source_repo=source_repo,
             )
-
-            is_step_up = False
-            amount = _extract_action_amount(action_args)
-            if (
-                router.hitl_required_tools and tool_name in router.hitl_required_tools
-            ) or (
-                router.hitl_amount_threshold and amount >= router.hitl_amount_threshold
-            ):
-                is_step_up = True
-
-            if verdict.is_blocked or is_step_up:
-                violation_code = STEP_UP_HITL_REQUIRED if is_step_up else (getattr(verdict, "triggered_tier", None) or getattr(verdict, "tier_triggered", None) or "ZONE4_POLICY_VIOLATION")
-                reason = f"Step-Up HITL Required for tool '{tool_name}' (${amount:,.2f})" if is_step_up else verdict.reason
-
-                forensic = _build_forensic_explanation(
-                    violation_code=violation_code,
-                    node_name=tool_name,
-                    node_id=tool_name,
-                    active_cce=cce,
-                    tool_name=tool_name,
-                    tool_args=action_args,
-                    dcpg_nodes=router.dcpg_store.get_nodes(cce.trace_id),
-                    verdict=verdict,
-                )
-
-                sink_nid = _record_graph_transition(
-                    router=router,
-                    cce=cce,
-                    node_name=tool_name,
-                    node_type="SINK",
-                    payload=f"[BLOCKED] {reason}",
-                    status="BLOCKED" if not router.pause_on_hitl else "HITL_PENDING",
-                    is_tainted=True,
-                    forensic_explanation=forensic,
-                    root_cause_node_id=forensic.get("root_cause_node_id"),
-                    metadata={
-                        "tier_triggered": violation_code,
-                        "forensic_explanation": forensic
-                    }
-                )
-
-                if router.pause_on_hitl:
-                    await router._pause_and_poll_hitl_async(
-                        trace_id=cce.trace_id,
-                        node_id=tool_name,
-                        node_name=tool_name,
-                        tool_name=tool_name,
-                        tool_args=action_args,
-                        violation_reason=reason,
-                        violation_code=violation_code,
-                        active_cce=cce
-                    )
+            if decision.masked_args is not None:
+                for k in list(eff_kwargs.keys()):
+                    if k in decision.masked_args:
+                        eff_kwargs[k] = decision.masked_args[k]
+                if len(eff_args) == 1 and isinstance(eff_args[0], dict):
+                    merged = dict(eff_args[0])
+                    for k, v in decision.masked_args.items():
+                        if k in merged:
+                            merged[k] = v
+                    eff_args[0] = merged
                 else:
-                    router.dcpg_store.execute_saga_rollback(cce.trace_id)
-                    prior_nodes = router.dcpg_store.get_nodes(cce.trace_id)
-                    for p_node in prior_nodes:
-                        if p_node.node_id != sink_nid and p_node.node_type in ("SOURCE", "TRANSFORMATION"):
-                            router.dcpg_store.add_edge(
-                                trace_id=cce.trace_id,
-                                source_node_id=sink_nid,
-                                target_node_id=p_node.node_id,
-                                flow_class="SAGA_COMPENSATION",
-                                detection_tier="SAGA_ROLLBACK_ENGINE",
-                                confidence_score=1.0,
-                                edge_type="SAGA_COMPENSATION"
-                            )
-                    router.ship_trace_telemetry(
-                        cce.trace_id,
-                        cce=cce,
-                        sync=True,
-                        override_verdict="BLOCKED",
-                        source_repo=source_repo
-                    )
-                    raise CausantSecurityException(
-                        f"Causant Zone-4 Security Gate Blocked '{tool_name}': {reason}",
-                        violation_code=violation_code,
-                        details={"tool_name": tool_name, "args": action_args, "forensic_explanation": forensic}
-                    )
+                    for idx in range(len(eff_args)):
+                        ak = f"arg_{idx}"
+                        if ak in decision.masked_args:
+                            eff_args[idx] = decision.masked_args[ak]
 
         start_t = time.perf_counter()
         if inspect.iscoroutinefunction(tool_fn):
-            result = await tool_fn(*args, **kwargs)
+            result = await tool_fn(*eff_args, **eff_kwargs)
         else:
-            result = tool_fn(*args, **kwargs)
+            result = tool_fn(*eff_args, **eff_kwargs)
         lat_ms = (time.perf_counter() - start_t) * 1000
 
         if cce is not None:
@@ -430,6 +315,9 @@ def _wrap_tool_callable(
                 content=res_str,
                 cce=cce
             )
+            if (not is_sink) and getattr(router, "auto_tokenize_secrets", True) and isinstance(result, (str, dict, list)):
+                from causant.neurotaint.sink_enforcer import tokenize_boundary_secrets
+                result = tokenize_boundary_secrets(router, cce, tool_name, result, origin_trust="INTERNAL_VERIFIED")
             node_status = "TAINTED_INGRESS" if cce.is_tainted else "CLEAN"
             tool_role = router.classify_node_role(tool_fn, name=tool_name)
             node_type = "SINK" if tool_role == ZONE4_PRIVILEGED_SINK else ("SOURCE" if ("read" in tool_name or "fetch" in tool_name or "lookup" in tool_name or "scrape" in tool_name or "query" in tool_name) else "TRANSFORMATION")
@@ -500,6 +388,13 @@ def protect_google_adk(
         **kwargs
     )
     active_router.source_repo = "Google-ADK"
+
+    # Pre-warm Pydantic SchemaValidator for sub-millisecond execution (< 1ms)
+    try:
+        _ = active_router._auto_provision_step0_cce("warmup", trace_id="__warmup__")
+        active_router.dcpg_store.clear("__warmup__")
+    except Exception:
+        pass
 
     # Identify topology and collect agents
     agents_map: Dict[str, Any] = {}
@@ -1359,7 +1254,12 @@ def protect_autogen(
 # 5. UNIVERSAL 1-LINE AUTO-DISPATCHER: protect_agent(app, **kwargs)
 # ============================================================================
 
-def protect_agent(target: Any, framework: Optional[str] = None, **kwargs: Any) -> Any:
+def protect_agent(
+    target: Any,
+    framework: Optional[str] = None,
+    mode: Optional[str] = None,
+    **kwargs: Any
+) -> Any:
     """
     Universal 1-Line Entrypoint for Auto-Detecting and Protecting Any Agent Framework:
     - LangGraph StateGraph / CompiledGraph / Pregel -> protect_langgraph()
@@ -1367,9 +1267,21 @@ def protect_agent(target: Any, framework: Optional[str] = None, **kwargs: Any) -
     - OpenAI Agents SDK Agent / Runner -> protect_openai_agents()
     - CrewAI Crew / Task / Agent -> protect_crewai()
     - Microsoft AutoGen Team / GroupChat / ConversableAgent -> protect_autogen()
+
+    Enterprise Enforcement Modes (LAW 3):
+    - "enforce" (default): Strict blocking + Reverse-Lamport Saga Rollback on security violations.
+    - "hitl_on_uncertain": Hard-blocks deterministic violations, routes soft probabilistic drift to HITL_PENDING.
+    - "shadow": Logs all violations and telemetry as [SHADOW_AUDIT] without raising exceptions.
     """
+    if mode is not None:
+        kwargs["mode"] = mode
+
     if getattr(target, "_causant_protected", False):
         return target
+
+    if kwargs.get("enable_os_sandbox"):
+        from causant.transport.subprocess_jail import install_cpython_audit_jail
+        install_cpython_audit_jail()
 
     if framework:
         f_norm = framework.lower().strip()

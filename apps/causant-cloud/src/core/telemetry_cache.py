@@ -159,13 +159,49 @@ class TelemetryCache:
                 return []
             result = []
             for sess_id, s_data in ws_sessions.items():
+                nodes = s_data.get("nodes", [])
+                is_hitl = any(
+                    n.get("status") == "HITL_PENDING"
+                    or n.get("taint_status") == "HITL_PENDING"
+                    or n.get("verdict") == "HITL_PENDING"
+                    or (isinstance(n.get("metadata"), dict) and n.get("metadata", {}).get("taint_status") == "HITL_PENDING")
+                    for n in nodes
+                )
+                is_blocked = any(
+                    n.get("status") in ("BLOCKED", "ROLLED_BACK")
+                    or n.get("taint_status") in ("BLOCKED", "ROLLED_BACK")
+                    or n.get("verdict") in ("BLOCKED", "ROLLED_BACK")
+                    or bool(n.get("is_blocked"))
+                    for n in nodes
+                )
+                has_threat = s_data.get("has_threat") or is_blocked or any(bool(n.get("is_tainted")) for n in nodes)
+
+                if is_hitl:
+                    session_verdict = "HITL_PENDING"
+                    session_taint = "HITL_PENDING"
+                    violation_code = "STEP_UP_HITL_REQUIRED"
+                elif is_blocked or has_threat:
+                    session_verdict = "BLOCKED"
+                    session_taint = "TAINTED"
+                    violation_code = (
+                        next((n.get("violation_code") for n in nodes if n.get("violation_code")), None)
+                        or next((n.get("tier_triggered") for n in nodes if n.get("tier_triggered")), None)
+                        or (nodes[0].get("metadata", {}).get("violation_code") if nodes and isinstance(nodes[0].get("metadata"), dict) else None)
+                        or "POLICY_VIOLATION"
+                    )
+                else:
+                    session_verdict = "ALLOW"
+                    session_taint = "CLEAN"
+                    violation_code = None
+
                 result.append({
                     "session_id": sess_id,
                     "workspace_id": workspace_id,
                     "topology_type": s_data.get("topology_type", "STAR"),
-                    "session_taint": "TAINTED" if s_data.get("has_threat") else "CLEAN",
-                    "verdict": "BLOCKED" if s_data.get("has_threat") else "ALLOW",
-                    "node_count": len(s_data.get("nodes", [])),
+                    "session_taint": session_taint,
+                    "verdict": session_verdict,
+                    "violation_code": violation_code,
+                    "node_count": len(nodes),
                     "edge_count": len(s_data.get("edges", [])),
                     "updated_at": s_data.get("updated_at", 0.0)
                 })

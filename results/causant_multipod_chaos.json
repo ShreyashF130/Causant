@@ -1,0 +1,58 @@
+{
+  "redis_url": "redis://127.0.0.1:59643/0",
+  "scenarios": [
+    {
+      "scenario": "1. Cross-Pod $CAUSANT_REF & max_uses",
+      "result": "c1=ALLOW c2=ALLOW c3=BLOCK egress=BLOCK bad_trace=BLOCK",
+      "status": "PASS",
+      "latency_ms": 45.54,
+      "detail": ""
+    },
+    {
+      "scenario": "2. Cross-Pod HITL -> SED Distillation",
+      "result": "same=ALLOW mut=HITL tainted=HITL",
+      "status": "PASS",
+      "latency_ms": 18.67,
+      "detail": ""
+    },
+    {
+      "scenario": "3. Cross-Pod revoke_trace_tree",
+      "result": "revoked=True pep=BLOCK",
+      "status": "PASS",
+      "latency_ms": 8.4,
+      "detail": ""
+    },
+    {
+      "scenario": "4. Cross-Pod A2A CO & HOTF Cap",
+      "result": "HOTF_blk=True CO_blk=True",
+      "status": "PASS",
+      "latency_ms": 8.42,
+      "detail": ""
+    },
+    {
+      "scenario": "5. Chaos Mid-Flight Redis Crash",
+      "result": "ref=BLOCK(1.14ms) fin=BLOCK(308.04ms) hotf=EXCEPTION_FAIL_CLOSED(311.59ms)",
+      "status": "PASS",
+      "latency_ms": 621.73,
+      "detail": ""
+    },
+    {
+      "scenario": "6. Cold vs Warm STAR SLA",
+      "result": "cold=31.46ms -> warm p50=37.65ms / p95=41.65ms",
+      "status": "PASS",
+      "latency_ms": 41.65,
+      "detail": "has_warmup_api=True; cold=31.46ms, warm_p50=37.65ms, warm_p95=41.65ms",
+      "raw": {
+        "has_warmup_api": true,
+        "cold_ms": 31.46,
+        "warm_times": [
+          42.49,
+          38.29,
+          35.1,
+          37.65,
+          36.56
+        ]
+      }
+    }
+  ]
+}

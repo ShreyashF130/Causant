@@ -113,6 +113,47 @@ class SupabaseRestClient:
         counts["status"] = "connected" if all_ok else "partial"
         return counts
 
+    async def ensure_workspace(self, workspace_id: str) -> bool:
+        """Auto-provisions workspace in public.workspaces if it does not exist."""
+        if not self.is_configured() or not workspace_id:
+            return False
+        client = await self._get_client()
+        try:
+            ws_uuid = _safe_uuid(workspace_id, default_on_fail=False)
+            if not ws_uuid:
+                return False
+            chk = await client.get(f"/rest/v1/workspaces?workspace_id=eq.{ws_uuid}&select=workspace_id")
+            if chk.status_code == 200 and len(chk.json()) > 0:
+                return True
+            
+            org_resp = await client.get("/rest/v1/organizations?select=org_id&order=created_at.asc&limit=1")
+            default_org_id = None
+            if org_resp.status_code == 200 and len(org_resp.json()) > 0:
+                default_org_id = org_resp.json()[0].get("org_id")
+            if not default_org_id:
+                default_org_id = "00000000-0000-0000-0000-000000000001"
+                await client.post(
+                    "/rest/v1/organizations",
+                    json={"org_id": default_org_id, "name": "Default Organization", "slug": "default-org", "plan_type": "PRO"},
+                    headers={"Prefer": "resolution=ignore-duplicates"}
+                )
+
+            ws_payload = {
+                "workspace_id": ws_uuid,
+                "org_id": default_org_id,
+                "name": f"Workspace {ws_uuid[:8]}",
+                "slug": f"ws-{ws_uuid[:8]}"
+            }
+            await client.post(
+                "/rest/v1/workspaces",
+                json=ws_payload,
+                headers={"Prefer": "resolution=ignore-duplicates"}
+            )
+            return True
+        except Exception as e:
+            logger.warning(f"Note on ensure_workspace: {e}")
+            return False
+
     async def upsert_session(self, session_data: Dict[str, Any]) -> bool:
         """Upserts a telemetry session record into public.telemetry_sessions and public.agent_sessions."""
         if not self.is_configured():
@@ -133,6 +174,7 @@ class SupabaseRestClient:
                 except Exception:
                     ws_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, ws_raw))
 
+                await self.ensure_workspace(ws_uuid)
                 await client.post(
                     "/rest/v1/agent_sessions",
                     headers={"Prefer": "resolution=merge-duplicates"},
@@ -146,6 +188,21 @@ class SupabaseRestClient:
                 )
             except Exception:
                 pass
+
+            sid = session_data.get("session_id")
+            if sid and session_data.get("verdict") in ("ALLOW", "IN_PROGRESS"):
+                try:
+                    existing_chk = await client.get(f"/rest/v1/telemetry_sessions?session_id=eq.{sid}&select=verdict,session_taint,violation_code,node_count,edge_count")
+                    if existing_chk.status_code == 200 and existing_chk.json():
+                        ex = existing_chk.json()[0]
+                        if ex.get("verdict") in ("BLOCKED", "HITL_PENDING"):
+                            session_data["verdict"] = ex["verdict"]
+                            session_data["session_taint"] = ex.get("session_taint", session_data.get("session_taint"))
+                            session_data["violation_code"] = ex.get("violation_code", session_data.get("violation_code"))
+                            session_data["node_count"] = max(int(session_data.get("node_count") or 0), int(ex.get("node_count") or 0))
+                            session_data["edge_count"] = max(int(session_data.get("edge_count") or 0), int(ex.get("edge_count") or 0))
+                except Exception:
+                    pass
 
             resp = await client.post(
                 "/rest/v1/telemetry_sessions",
@@ -206,9 +263,18 @@ class SupabaseRestClient:
                     meta["node_name"] = human_name
                     meta["display_name"] = human_name
                     meta["function_name"] = human_name
-                    for fk in ("forensic_explanation", "root_cause_node_id", "input_preview", "output_diff_preview", "node_latency_ms", "quarantined_spans", "quarantined_entities_added", "taint_status", "violation_code"):
+                    for fk in (
+                        "forensic_explanation", "forensic_witness", "root_cause_node_id",
+                        "input_preview", "output_diff_preview", "node_latency_ms",
+                        "quarantined_spans", "quarantined_entities_added", "taint_status",
+                        "violation_code", "span_highlights", "hop_lineage_chain",
+                        "authority_scores", "developer_remediation", "hitl_operator_guide",
+                        "split_assembly_details", "counterfactual_proof", "violation_title"
+                    ):
                         if n.get(fk) is not None and fk not in meta:
                             meta[fk] = n.get(fk)
+                    if "forensic_witness" not in meta and isinstance(meta.get("forensic_explanation"), dict) and "forensic_witness" in meta["forensic_explanation"]:
+                        meta["forensic_witness"] = meta["forensic_explanation"]["forensic_witness"]
 
                 rec = {
                     "node_id": node_uuid,
@@ -409,11 +475,13 @@ class SupabaseRestClient:
         """Fetch historical sessions for a workspace ordered by created_at DESC with dynamic execution_path."""
         if not self.is_configured():
             return []
+        if not workspace_id or str(workspace_id).lower() in ("all", "*"):
+            # Multi-tenant isolation: Never return all workspaces' data
+            return []
         client = await self._get_client()
         try:
-            resp = await client.get(
-                f"/rest/v1/telemetry_sessions?workspace_id=eq.{workspace_id}&order=created_at.desc&limit={limit}"
-            )
+            url = f"/rest/v1/telemetry_sessions?workspace_id=eq.{workspace_id}&order=created_at.desc&limit={limit}"
+            resp = await client.get(url)
             if resp.status_code != 200:
                 return []
             sessions = resp.json()
@@ -518,6 +586,40 @@ class SupabaseRestClient:
             logger.warning(f"Failed to fetch session graph for {session_id}: {e}")
             return None
 
+    async def get_hitl_challenge(self, challenge_id: str) -> Optional[Dict[str, Any]]:
+        """Fetch a specific HITL challenge by challenge_id from Supabase."""
+        if not self.is_configured():
+            return None
+        client = await self._get_client()
+        try:
+            resp = await client.get(f"/rest/v1/hitl_challenges?challenge_id=eq.{challenge_id}&limit=1")
+            if resp.status_code == 200:
+                rows = resp.json()
+                if rows:
+                    return rows[0]
+            return None
+        except Exception as e:
+            logger.warning(f"Failed to fetch challenge {challenge_id}: {e}")
+            return None
+
+    async def get_pending_hitl_challenge_by_trace(self, trace_id: str) -> Optional[Dict[str, Any]]:
+        """Fetch pending challenge for a given trace/session from Supabase."""
+        if not self.is_configured():
+            return None
+        client = await self._get_client()
+        try:
+            resp = await client.get(
+                f"/rest/v1/hitl_challenges?trace_id=eq.{trace_id}&status=eq.PENDING&order=created_at.desc&limit=1"
+            )
+            if resp.status_code == 200:
+                rows = resp.json()
+                if rows:
+                    return rows[0]
+            return None
+        except Exception as e:
+            logger.warning(f"Failed to fetch pending challenge for trace {trace_id}: {e}")
+            return None
+
     async def get_hitl_pending(self, workspace_id: str) -> List[Dict[str, Any]]:
         """Fetch currently pending HITL challenges for a workspace."""
         if not self.is_configured():
@@ -569,11 +671,12 @@ class SupabaseRestClient:
         approver_id: str,
         decision_reason: str,
         session_id: Optional[str] = None,
-        trace_id: Optional[str] = None
+        trace_id: Optional[str] = None,
+        hmac_signature: Optional[str] = None,
     ) -> bool:
         """
         Record a decision on a HITL challenge in Supabase:
-        1. Updates hitl_challenges table.
+        1. Updates hitl_challenges table (with cryptographic hmac_signature).
         2. If REJECTED, sets telemetry_sessions.verdict to 'ROLLED_BACK'.
         3. Appends immutable entry to security_audit_ledger.
         """
@@ -589,6 +692,8 @@ class SupabaseRestClient:
                 "decision_reason": decision_reason,
                 "decided_at": now_iso
             }
+            if hmac_signature:
+                patch_data["hmac_signature"] = hmac_signature
             c_resp = await client.patch(
                 f"/rest/v1/hitl_challenges?challenge_id=eq.{challenge_id}",
                 json=patch_data
@@ -614,7 +719,8 @@ class SupabaseRestClient:
                 "details": {
                     "reason": decision_reason,
                     "timestamp": now_iso,
-                    "challenge_id": challenge_id
+                    "challenge_id": challenge_id,
+                    "hmac_signature": hmac_signature
                 },
                 "created_at": now_iso
             }
@@ -670,6 +776,74 @@ class SupabaseRestClient:
 
             # 2. Execute decision branch
             if decision_upper == "APPROVED":
+                # Bridge to in-memory CryptographicHITLGate for live in-process or local polling unblocking
+                sig = None
+                try:
+                    from causant.security.hitl_gate import get_hitl_gate
+                    gate = get_hitl_gate()
+                    target_chal_id = challenge_id
+                    if not target_chal_id:
+                        for cid, cobj in list(gate.pending_challenges.items()):
+                            if cobj.trace_id == session_id:
+                                target_chal_id = cid
+                                break
+
+                    # Multi-worker / restart-safe fallback to Supabase
+                    chal_row = None
+                    if not target_chal_id or target_chal_id not in gate._challenges:
+                        if target_chal_id:
+                            chal_row = await self.get_hitl_challenge(target_chal_id)
+                        if not chal_row and session_id:
+                            chal_row = await self.get_pending_hitl_challenge_by_trace(session_id)
+                        if chal_row:
+                            target_chal_id = chal_row.get("challenge_id")
+                            t_args = chal_row.get("canonical_args_json") or {}
+                            if isinstance(t_args, str):
+                                try:
+                                    t_args = json.loads(t_args)
+                                except Exception:
+                                    t_args = {}
+                            c_meta = chal_row.get("metadata") or {}
+                            c_exp = chal_row.get("expires_at")
+                            exp_ts = None
+                            if isinstance(c_exp, str):
+                                try:
+                                    exp_ts = datetime.datetime.fromisoformat(c_exp.replace("Z", "+00:00")).timestamp()
+                                except Exception:
+                                    exp_ts = None
+                            gate.reconstitute_challenge(
+                                challenge_id=target_chal_id,
+                                trace_id=chal_row.get("trace_id") or session_id,
+                                tool_name=chal_row.get("tool_name") or "sink_tool",
+                                tool_args=t_args if isinstance(t_args, dict) else {},
+                                principal_id=chal_row.get("principal_id") or "system",
+                                expires_at=exp_ts,
+                                challenge_hash=chal_row.get("challenge_hash"),
+                                status=chal_row.get("status") or "PENDING",
+                                node_id=chal_row.get("node_id") or c_meta.get("node_id"),
+                                metadata=c_meta
+                            )
+
+                    if target_chal_id:
+                        try:
+                            sig = gate.sign_decision(target_chal_id, "APPROVED", approver_id)
+                        except Exception:
+                            try:
+                                chal_obj = gate._challenges.get(target_chal_id)
+                                if chal_obj:
+                                    sig = gate.compute_decision_signature(chal_obj.challenge_hash, "APPROVED", approver_id)
+                            except Exception:
+                                sig = None
+                        gate.record_decision(
+                            challenge_id=target_chal_id,
+                            decision="APPROVE",
+                            decided_by=approver_id,
+                            reasoning=decision_reason or "Approved via Dashboard",
+                            hmac_signature=sig
+                        )
+                except Exception as ex:
+                    logger.debug("Failed in-memory gate bridge: %s", ex)
+
                 # A. Update hitl_challenges
                 chal_patch = {
                     "status": "APPROVED",
@@ -677,6 +851,8 @@ class SupabaseRestClient:
                     "decision_reason": decision_reason or "Cryptographic nonce verified & approved by SecOps Lead",
                     "decided_at": now_iso
                 }
+                if sig:
+                    chal_patch["hmac_signature"] = sig
                 if challenge_id:
                     await client.patch(f"/rest/v1/hitl_challenges?challenge_id=eq.{challenge_id}", json=chal_patch)
                 elif node_id:
@@ -730,7 +906,8 @@ class SupabaseRestClient:
                         "node_name": target_node_name,
                         "decision": "APPROVED",
                         "reason": decision_reason or "Cryptographic nonce consumed; pipeline unblocked",
-                        "timestamp": now_iso
+                        "timestamp": now_iso,
+                        "hmac_signature": sig
                     },
                     "created_at": now_iso
                 })

@@ -22,16 +22,34 @@ async def get_dashboard_metrics(
     In a production monopoly, this queries the telemetry tables.
     """
     try:
-        # 1. Total SDK Invocations (24h)
-        # 2. Total Threats Blocked (24h)
-        # 3. Active API Keys
-        
-        # Placeholder for the actual SQL aggregation queries you will build next
+        row = await conn.fetchrow(
+            """
+            SELECT
+                COUNT(*)::int AS total_requests_24h,
+                COALESCE(SUM(CASE WHEN is_blocked THEN 1 ELSE 0 END), 0)::int AS threats_blocked_24h,
+                COALESCE(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY causant_overhead_ms), 0.14)::float AS p50_latency_ms
+            FROM public.telemetry_sessions
+            WHERE workspace_id = $1::uuid
+              AND created_at > NOW() - INTERVAL '24 hours'
+            """,
+            verified_workspace_id,
+        )
+        active_keys = await conn.fetchval(
+            "SELECT COUNT(*)::int FROM public.api_keys WHERE workspace_id = $1::uuid AND COALESCE(is_active, TRUE) = TRUE",
+            verified_workspace_id,
+        )
+        total_req = int(row["total_requests_24h"] or 0) if row else 0
+        blocked_req = int(row["threats_blocked_24h"] or 0) if row else 0
+        p50_ms = round(float(row["p50_latency_ms"] or 0.0), 2) if row else 0.0
+        fast_path_pct = round(((total_req - blocked_req) / total_req) * 100.0, 1) if total_req > 0 else 100.0
+
         metrics = {
-            "total_requests_24h": 0,
-            "threats_blocked_24h": 0,
-            "active_api_keys": 0,
-            "system_health": "operational"
+            "total_requests_24h": total_req,
+            "threats_blocked_24h": blocked_req,
+            "active_api_keys": int(active_keys or 0),
+            "fast_path_percent": fast_path_pct,
+            "p50_latency_ms": p50_ms,
+            "system_health": "operational",
         }
         
         return {

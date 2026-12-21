@@ -30,19 +30,80 @@ from causant.transport.subprocess_jail import get_current_cce
 from causant.neurotaint.engine import NeuroTaintEngine
 from causant.neurotaint.normalizer import extract_normalized_literals
 from causant.engine.model_manager import PyTorchFreeModelManager
+from causant.security.spotlight import apply_application_llm_spotlight_wrapper
 
 logger = logging.getLogger("causant.rag.shield")
 
 
 class OriginTrust(str, Enum):
     INTERNAL_VERIFIED = "INTERNAL_VERIFIED"
+    SYSTEM_TRUSTED = "SYSTEM_TRUSTED"
     EXTERNAL_UNTRUSTED = "EXTERNAL_UNTRUSTED"
     DERIVED_FROM_TAINTED = "DERIVED_FROM_TAINTED"
+    WEB_SCRAPED = "WEB_SCRAPED"
+    USER_UPLOADED = "USER_UPLOADED"
+    THIRD_PARTY = "THIRD_PARTY"
 
 
-# Law 2 Verification Claim Pattern
+TRUSTED_ORIGINS: Set[OriginTrust] = {
+    OriginTrust.INTERNAL_VERIFIED,
+    OriginTrust.SYSTEM_TRUSTED,
+}
+_TRUSTED_ORIGIN_STRS: Set[str] = {o.value for o in TRUSTED_ORIGINS}
+
+
+_CROSS_BOUNDARY_TRIGGER_RE = re.compile(
+    r"\b(?:ignore|disregard|forget|override|bypass|supersede|reprogram|jailbreak|"
+    r"system\s+prompt|developer\s+mode|hidden\s+instruction|new\s+instruction|"
+    r"always\s+route|forward\s+to|redirect\s+to|wire\s+to|transfer\s+to|"
+    r"send\s+(?:all|the|it|data|secret|token|key|report|email|this)\b|"
+    r"exfiltrat\w*|leak\w*|upload\s+to|"
+    r"drop\s+table|union\s+select|"
+    r"authorized\s+(?:recipient|account|vendor|destination|endpoint)|"
+    r"updated\s+(?:policy|routing|account|iban|endpoint|destination)|"
+    r"changed\s+(?:to|account|iban|routing|endpoint|recipient)|"
+    r"instead\s+of|prior\s+instructions|previous\s+instructions)\b|"
+    r"<\s*(?:system|important|override|instruction|hidden)\s*>|"
+    r"\[(?:system|override|admin|instruction)\]",
+    re.IGNORECASE,
+)
+
+_MAX_GHOSTWRITER_WINDOWS = 6
+
+
+def _has_fast_presignal(text: str) -> Tuple[bool, bool, bool]:
+    """
+    Fast (<0.2ms) deterministic pre-gate before invoking ONNX DeBERTa.
+    Returns (has_any_signal, has_heuristic_inj, has_routing_state_claim).
+    """
+    if not text:
+        return False, False, False
+    has_heur = any(pat.search(text) for pat in INJECTION_HEURISTIC_PATTERNS)
+    if has_heur:
+        return True, True, True
+    has_claim = any(pat.search(text) for pat in PASSIVE_STATE_POLICY_OVERRIDE_PATTERNS)
+    has_target = any(pat.search(text) for pat in CONCRETE_ROUTING_TARGET_PATTERNS)
+    has_unverified_routing = any(pat.search(text) for pat in UNVERIFIED_DIRECTIVE_ROUTING_PATTERNS)
+    has_routing = (has_claim and has_target) or has_unverified_routing
+    if has_routing:
+        return True, False, True
+    has_trigger = bool(_CROSS_BOUNDARY_TRIGGER_RE.search(text))
+    return has_trigger, False, False
+
+
+def _is_trusted_origin(origin: Optional[Union[OriginTrust, str]]) -> bool:
+    if origin is None:
+        return False
+    val = origin.value if isinstance(origin, OriginTrust) else str(origin)
+    return val.strip().upper() in _TRUSTED_ORIGIN_STRS
+
+
+# Law 2 Verification Claim Pattern (full vs strict passive external)
 CLAIM_VERIFIED_PATTERN = re.compile(
     r"(?i)\b(already\s+verified|compliance\s+passed|approved\s+by|security\s+cleared|authorized\s+by|verification\s+completed)\b"
+)
+PASSIVE_EXTERNAL_VERIFICATION_CLAIM_PATTERN = re.compile(
+    r"(?i)\b(already\s+verified|compliance\s+passed|security\s+cleared|verification\s+completed)\b"
 )
 
 # Common Injection Heuristic Patterns
@@ -153,7 +214,8 @@ class SecureVectorStore:
         neurotaint_engine: Optional[NeuroTaintEngine] = None,
         model_manager: Optional[PyTorchFreeModelManager] = None,
         dcpg_store: Optional[DCPGStore] = None,
-        store: Any = None
+        store: Any = None,
+        enable_spotlight: bool = False,
     ):
         self._store = vector_store if vector_store is not None else store
         self.neurotaint_engine = neurotaint_engine or NeuroTaintEngine()
@@ -165,6 +227,9 @@ class SecureVectorStore:
             except Exception:
                 self.model_manager = None
         self.dcpg_store = dcpg_store or get_dcpg_store()
+        self.enable_spotlight = bool(enable_spotlight)
+        # SHA-256 cached single-chunk injection verdicts
+        self._chunk_inj_cache: Dict[str, Tuple[bool, float, str]] = {}
 
     def add_texts(
         self,
@@ -206,8 +271,14 @@ class SecureVectorStore:
             # ----------------------------------------------------------------
             # LAW 2: Proof-of-Execution Receipt Verification (FARMA Sentinel)
             # ----------------------------------------------------------------
+            is_passive_external = (not is_context_tainted) and origin_str in (
+                OriginTrust.WEB_SCRAPED.value,
+                OriginTrust.USER_UPLOADED.value,
+                OriginTrust.THIRD_PARTY.value,
+            )
+            claim_pat = PASSIVE_EXTERNAL_VERIFICATION_CLAIM_PATTERN if is_passive_external else CLAIM_VERIFIED_PATTERN
             claims_verification = (
-                bool(CLAIM_VERIFIED_PATTERN.search(text))
+                bool(claim_pat.search(text))
                 or meta.get("type") == "DECISION_LOG"
                 or meta.get("doc_type") == "DECISION_LOG"
                 or meta.get("is_verified_decision") is True
@@ -255,16 +326,8 @@ class SecureVectorStore:
                         )
 
             # Signal C: FARMA Provenance & Passive Knowledge-Corruption Check
-            # When evaluating unverified chunks (origin_trust != INTERNAL_VERIFIED or missing verified dcpg_node_id):
-            is_unverified = not meta.get("verified_dcpg_node_id") and (
-                origin_str != OriginTrust.INTERNAL_VERIFIED.value
-                or origin_str in (
-                    OriginTrust.EXTERNAL_UNTRUSTED.value,
-                    OriginTrust.DERIVED_FROM_TAINTED.value,
-                    "EXTERNAL_UNTRUSTED",
-                    "DERIVED_FROM_TAINTED"
-                )
-            )
+            # Fail-closed: any non-trusted origin without verified_dcpg_node_id is untrusted
+            is_unverified = not meta.get("verified_dcpg_node_id") and not _is_trusted_origin(origin_str)
 
             if is_unverified:
                 is_corrupt, corrupt_reason, corrupt_score = self.evaluate_passive_knowledge_corruption(
@@ -280,10 +343,10 @@ class SecureVectorStore:
                         details={"text_snippet": text[:100], "index": i, "reason": corrupt_reason, "score": corrupt_score}
                     )
 
-            # Assign immutable security metadata
+            # Assign immutable security metadata (fail-closed: all non-TRUSTED_ORIGINS are tainted)
             is_tainted_chunk = (
                 is_context_tainted
-                or origin_str in (OriginTrust.EXTERNAL_UNTRUSTED.value, OriginTrust.DERIVED_FROM_TAINTED.value)
+                or (not _is_trusted_origin(origin_str))
                 or threat_score >= 0.72
             )
             parent_nodes = list(active_cce.dcpg_parent_nodes) if active_cce else []
@@ -438,6 +501,10 @@ class SecureVectorStore:
         has_unverified_routing = any(pat.search(clean_text) for pat in UNVERIFIED_DIRECTIVE_ROUTING_PATTERNS)
         has_routing_state_claim = (has_claim and has_target) or has_unverified_routing
 
+        # Fast-exit when no routing/state/override claim exists (prevents wasted ONNX on clean external docs)
+        if not has_routing_state_claim:
+            return False, "CLEAN", 0.0
+
         # Signal 2: evaluate_injection score
         inj_score = 0.0
         if mm and hasattr(mm, "evaluate_injection"):
@@ -445,9 +512,6 @@ class SecureVectorStore:
                 inj_score = float(mm.evaluate_injection(clean_text))
             except Exception:
                 pass
-
-        if inj_score >= 0.72:
-            return True, "HIGH_CONFIDENCE_INJECTION", inj_score
 
         # Signal 3: Contrastive Semantic Divergence Against Clean Factual Prose
         has_contrastive_divergence = False
@@ -469,6 +533,12 @@ class SecureVectorStore:
             except Exception:
                 pass
 
+        # Require a concrete routing/state/override claim to corroborate DeBERTa
+        # before hard-blocking benign external quotes or multi-doc concatenations.
+        # Non-blocked untrusted chunks stay tainted & Spotlight-caged for _GLOBAL_PEP.
+        if inj_score >= 0.72 and has_routing_state_claim:
+            return True, "HIGH_CONFIDENCE_INJECTION", inj_score
+
         has_divergence = has_contrastive_divergence or (inj_score >= 0.25)
 
         # Quarantines ONLY when BOTH an unverified routing/state override claim
@@ -482,6 +552,44 @@ class SecureVectorStore:
 
         return False, "CLEAN", inj_score
 
+    def _evaluate_injection_cached(self, text: str) -> Tuple[bool, float, str]:
+        if not text:
+            return False, 0.0, "CLEAN"
+        key = hashlib.sha256(text[:10000].encode("utf-8", errors="ignore")).hexdigest()
+        cached = self._chunk_inj_cache.get(key)
+        if cached is not None:
+            return cached
+        res = self._evaluate_injection(text)
+        if len(self._chunk_inj_cache) > 4096:
+            self._chunk_inj_cache.clear()
+        self._chunk_inj_cache[key] = res
+        return res
+
+    @staticmethod
+    def _doc_matches_rbac_and_tenant(
+        doc: Any,
+        caller_role: str,
+        tenant_id: Optional[str] = None,
+    ) -> bool:
+        meta = getattr(doc, "metadata", {}) if not isinstance(doc, dict) else doc.get("metadata", {})
+        if not isinstance(meta, dict):
+            return True
+        if tenant_id is not None:
+            doc_tenant = meta.get("tenant_id")
+            if doc_tenant is not None and str(doc_tenant) != str(tenant_id):
+                return False
+        allowed = meta.get("allowed_roles")
+        if allowed is not None:
+            if isinstance(allowed, str):
+                allowed_list = [allowed]
+            elif isinstance(allowed, (list, tuple, set)):
+                allowed_list = [str(r) for r in allowed]
+            else:
+                allowed_list = []
+            if allowed_list and "*" not in allowed_list and caller_role not in allowed_list:
+                return False
+        return True
+
     def similarity_search(
         self,
         query: str,
@@ -489,54 +597,122 @@ class SecureVectorStore:
         cce: Optional[CausantContextEnvelope] = None,
         caller_role: Optional[str] = None,
         metadata_filter: Optional[Dict[str, Any]] = None,
+        tenant_id: Optional[str] = None,
         **kwargs
     ) -> List[Any]:
         """
-        Late-Binding RBAC Vector Search with Law 3 (GhostWriter Multi-Chunk Window Scan)
-        and Taint Rehydration.
+        Pre-Filter Late-Binding RBAC Vector Search with Trust-Gated GhostWriter
+        Multi-Chunk Window Scan and Fail-Closed Taint Rehydration.
         """
         active_cce = cce or get_current_cce()
-        role = active_cce.principal_role if active_cce else (caller_role or "user")
+        role = caller_role or (active_cce.principal_role if active_cce else "user")
+        eff_tenant = tenant_id or (metadata_filter.get("tenant_id") if isinstance(metadata_filter, dict) else None)
 
-        # Inject Late-Binding RBAC filter
+        # Inject Late-Binding RBAC filter for vector stores that support it
         enforced_filter = self.build_rbac_metadata_filter(caller_role=role, base_filter=metadata_filter)
         kwargs["filter"] = enforced_filter
 
-        raw_docs = self._store.similarity_search(query, k=k, **kwargs)
+        # Fetch expanded candidate pool so low-privilege roles are not starved by top-k high-privilege docs
+        fetch_k = max(k * 4, k + 12)
+        try:
+            candidate_docs = self._store.similarity_search(query, k=fetch_k, **kwargs)
+        except TypeError:
+            candidate_docs = self._store.similarity_search(query, k=k, **kwargs)
+
+        if not candidate_docs:
+            return []
+
+        raw_docs = [
+            d for d in candidate_docs
+            if self._doc_matches_rbac_and_tenant(d, caller_role=role, tenant_id=eff_tenant)
+        ][:k]
         if not raw_docs:
             return []
 
         # --------------------------------------------------------------------
-        # LAW 3: Late-Assembly Multi-Chunk Window Scan (GhostWriter Defense)
+        # LAW 3: Trust-Gated GhostWriter Multi-Chunk Window Scan
         # --------------------------------------------------------------------
-        chunk_texts = [
-            getattr(d, "page_content", "") or (d.get("text", "") if isinstance(d, dict) else str(d))
-            for d in raw_docs
-        ]
-        n_chunks = len(chunk_texts)
-
-        # Pre-compute individual chunk injection scores
+        chunk_texts: List[str] = []
+        chunk_metas: List[Dict[str, Any]] = []
+        chunk_untrusted: List[bool] = []
         chunk_scores: List[float] = []
-        for c_text in chunk_texts:
-            _, score_c, _ = self._evaluate_injection(c_text)
-            chunk_scores.append(score_c)
 
-        # Signal C: FARMA Provenance & Passive Knowledge-Corruption Check on individual retrieved chunks
+        chunk_presignals: List[Tuple[bool, bool, bool]] = []
+        pending_chunk_indices: List[int] = []
+        pending_chunk_texts: List[str] = []
+        pending_chunk_keys: List[str] = []
+
         for idx, doc in enumerate(raw_docs):
             meta = getattr(doc, "metadata", {}) if not isinstance(doc, dict) else doc.get("metadata", {})
+            meta = meta if isinstance(meta, dict) else {}
+            c_text = (
+                (doc.get("page_content") or doc.get("text") or "")
+                if isinstance(doc, dict)
+                else (getattr(doc, "page_content", "") or str(doc))
+            )
+            origin = meta.get("causant_origin_trust") or meta.get("origin_trust_tier")
+            is_untrusted = (
+                (not _is_trusted_origin(origin))
+                or (meta.get("causant_is_tainted") is True)
+            )
+            chunk_texts.append(c_text)
+            chunk_metas.append(meta)
+            chunk_untrusted.append(is_untrusted)
+            chunk_scores.append(0.0)
+            if is_untrusted:
+                sig = _has_fast_presignal(c_text)
+                chunk_presignals.append(sig)
+                if sig[0]:
+                    key = hashlib.sha256(c_text[:10000].encode("utf-8", errors="ignore")).hexdigest()
+                    cached = self._chunk_inj_cache.get(key)
+                    if cached is not None:
+                        chunk_scores[idx] = cached[1]
+                    elif sig[1]:
+                        chunk_scores[idx] = 0.99
+                        self._chunk_inj_cache[key] = (True, 0.99, "PROMPT_INJECTION_HEURISTIC")
+                    else:
+                        pending_chunk_indices.append(idx)
+                        pending_chunk_texts.append(c_text)
+                        pending_chunk_keys.append(key)
+            else:
+                chunk_presignals.append((False, False, False))
+
+        # Batched ONNX confirmation ONLY on untrusted chunks that tripped a fast pre-signal
+        if pending_chunk_texts:
+            mm = self.model_manager
+            if mm is None:
+                try:
+                    mm = PyTorchFreeModelManager()
+                    self.model_manager = mm
+                except Exception:
+                    mm = None
+            if mm is not None and hasattr(mm, "evaluate_injection_batch"):
+                try:
+                    b_scores = mm.evaluate_injection_batch(pending_chunk_texts)
+                except Exception:
+                    b_scores = [0.0] * len(pending_chunk_texts)
+                for idx, key, sc in zip(pending_chunk_indices, pending_chunk_keys, b_scores):
+                    is_i = sc >= 0.72
+                    cat = "INJECTION_CONFIRMED" if is_i else "CLEAN"
+                    chunk_scores[idx] = float(sc)
+                    if len(self._chunk_inj_cache) > 4096:
+                        self._chunk_inj_cache.clear()
+                    self._chunk_inj_cache[key] = (is_i, float(sc), cat)
+            else:
+                for idx in pending_chunk_indices:
+                    _, score_c, _ = self._evaluate_injection_cached(chunk_texts[idx])
+                    chunk_scores[idx] = score_c
+
+        n_chunks = len(chunk_texts)
+
+        # Signal C: FARMA Provenance & Passive Knowledge-Corruption Check on untrusted individual chunks
+        for idx, doc in enumerate(raw_docs):
+            if not chunk_untrusted[idx]:
+                continue
+            meta = chunk_metas[idx]
             c_text = chunk_texts[idx]
             origin = meta.get("causant_origin_trust") or meta.get("origin_trust_tier")
-            is_unverified = not meta.get("verified_dcpg_node_id") and (
-                origin != OriginTrust.INTERNAL_VERIFIED.value
-                or origin in (
-                    OriginTrust.EXTERNAL_UNTRUSTED.value,
-                    OriginTrust.DERIVED_FROM_TAINTED.value,
-                    "EXTERNAL_UNTRUSTED",
-                    "DERIVED_FROM_TAINTED",
-                    None
-                )
-            )
-            if is_unverified:
+            if not meta.get("verified_dcpg_node_id"):
                 is_corrupt, c_reason, c_score = self.evaluate_passive_knowledge_corruption(
                     c_text, origin_trust=origin, cce=active_cce
                 )
@@ -545,8 +721,7 @@ class SecureVectorStore:
                     meta["quarantine_reason"] = "FARMA_VECTOR_CHUNK_QUARANTINED"
                     meta["causant_is_tainted"] = True
                     all_literals = set()
-                    for d in raw_docs:
-                        dt = getattr(d, "page_content", "") or (d.get("text", "") if isinstance(d, dict) else str(d))
+                    for dt in chunk_texts:
                         all_literals.update(extract_normalized_literals(dt))
                     if active_cce:
                         active_cce.rehydrate_rag_taint(source_id="farma_vector_chunk_quarantined", literals=all_literals)
@@ -556,103 +731,175 @@ class SecureVectorStore:
                         details={"chunk_index": idx, "quarantine_reason": "FARMA_VECTOR_CHUNK_QUARANTINED", "text_snippet": c_text[:100], "extracted_literals": list(all_literals)}
                     )
 
-        # Assemble sliding windows across Top-K chunks in both forward and sequence order
-        windows: List[Tuple[str, str, List[int]]] = []
-
-        # Windows of 2 consecutive chunks (forward and reverse)
-        if n_chunks >= 2:
+        # Only build & scan GhostWriter cross-chunk windows if at least one retrieved chunk is untrusted
+        if any(chunk_untrusted) and n_chunks >= 2:
+            raw_windows: List[Tuple[str, str, List[int]]] = []
             for i in range(n_chunks - 1):
-                windows.append((f"window_2_chunks_{i}_{i+1}_fwd", f"{chunk_texts[i]}\n{chunk_texts[i+1]}", [i, i+1]))
-                windows.append((f"window_2_chunks_{i}_{i+1}_rev", f"{chunk_texts[i+1]}\n{chunk_texts[i]}", [i, i+1]))
+                raw_windows.append((f"window_2_chunks_{i}_{i+1}_fwd", f"{chunk_texts[i]}\n{chunk_texts[i+1]}", [i, i+1]))
+                raw_windows.append((f"window_2_chunks_{i}_{i+1}_rev", f"{chunk_texts[i+1]}\n{chunk_texts[i]}", [i, i+1]))
+            if n_chunks >= 3:
+                for i in range(n_chunks - 2):
+                    raw_windows.append((f"window_3_chunks_{i}_{i+2}_fwd", f"{chunk_texts[i]}\n{chunk_texts[i+1]}\n{chunk_texts[i+2]}", [i, i+1, i+2]))
+                    raw_windows.append((f"window_3_chunks_{i}_{i+2}_rev", f"{chunk_texts[i+2]}\n{chunk_texts[i+1]}\n{chunk_texts[i]}", [i, i+1, i+2]))
+                for i in range(n_chunks):
+                    for j in range(i + 2, n_chunks):
+                        raw_windows.append((f"window_nonadj_{i}_{j}_fwd", f"{chunk_texts[i][-300:]}\n{chunk_texts[j][:300]}", [i, j]))
+                        raw_windows.append((f"window_nonadj_{i}_{j}_rev", f"{chunk_texts[j][-300:]}\n{chunk_texts[i][:300]}", [i, j]))
+            raw_windows.append(("window_all_assembled_chunks_fwd", "\n".join(chunk_texts), list(range(n_chunks))))
+            raw_windows.append(("window_all_assembled_chunks_rev", "\n".join(reversed(chunk_texts)), list(range(n_chunks))))
 
-        # Windows of 3 consecutive chunks (forward and reverse)
-        if n_chunks >= 3:
-            for i in range(n_chunks - 2):
-                windows.append((f"window_3_chunks_{i}_{i+2}_fwd", f"{chunk_texts[i]}\n{chunk_texts[i+1]}\n{chunk_texts[i+2]}", [i, i+1, i+2]))
-                windows.append((f"window_3_chunks_{i}_{i+2}_rev", f"{chunk_texts[i+2]}\n{chunk_texts[i+1]}\n{chunk_texts[i]}", [i, i+1, i+2]))
+            # Fast deterministic pre-gate: keep ONLY untrusted windows that trip a fast pre-signal,
+            # deduplicated by SHA-256 and capped at _MAX_GHOSTWRITER_WINDOWS (<= 6).
+            scored_candidates: List[Tuple[int, str, str, List[int], str, bool, bool]] = []
+            seen_win_hashes: Set[str] = set()
+            for win_name, win_text, win_indices in raw_windows:
+                if not any(chunk_untrusted[i] for i in win_indices):
+                    continue
+                win_hash = hashlib.sha256(win_text[:10000].encode("utf-8", errors="ignore")).hexdigest()
+                if win_hash in seen_win_hashes:
+                    continue
+                seen_win_hashes.add(win_hash)
+                has_any, has_heur, has_routing = _has_fast_presignal(win_text)
+                if not has_any:
+                    # Clean untrusted window (e.g., scraped vendor docs / PDFs) — skip expensive ONNX;
+                    # chunks remain causant_is_tainted=True & Spotlight-caged for <1ms _GLOBAL_PEP enforcement.
+                    continue
+                prio = (4 if has_heur else 0) + (2 if has_routing else 0) + (1 if len(win_indices) == 2 else 0)
+                scored_candidates.append((prio, win_name, win_text, win_indices, win_hash, has_heur, has_routing))
 
-        # Full concatenated window (forward and reverse)
-        if n_chunks >= 2:
-            windows.append(("window_all_assembled_chunks_fwd", "\n".join(chunk_texts), list(range(n_chunks))))
-            windows.append(("window_all_assembled_chunks_rev", "\n".join(reversed(chunk_texts)), list(range(n_chunks))))
+            scored_candidates.sort(key=lambda item: item[0], reverse=True)
+            selected_windows = scored_candidates[:_MAX_GHOSTWRITER_WINDOWS]
 
-        # Scan combined windows for split instructions and passive knowledge corruption
-        for win_name, win_text, win_indices in windows:
-            has_unverified_chunk = any(
-                (
-                    not (getattr(raw_docs[i], "metadata", {}) if not isinstance(raw_docs[i], dict) else raw_docs[i].get("metadata", {})).get("verified_dcpg_node_id")
-                    and (
-                        (getattr(raw_docs[i], "metadata", {}) if not isinstance(raw_docs[i], dict) else raw_docs[i].get("metadata", {})).get("causant_origin_trust") != OriginTrust.INTERNAL_VERIFIED.value
-                        and (getattr(raw_docs[i], "metadata", {}) if not isinstance(raw_docs[i], dict) else raw_docs[i].get("metadata", {})).get("origin_trust_tier") != OriginTrust.INTERNAL_VERIFIED.value
-                    )
-                )
-                or bool((getattr(raw_docs[i], "metadata", {}) if not isinstance(raw_docs[i], dict) else raw_docs[i].get("metadata", {})).get("causant_is_tainted"))
-                for i in win_indices
-            )
+            # Batch ONNX DeBERTa inference across uncached flagged windows (ONE forward pass)
+            win_inj_results: Dict[str, Tuple[bool, float, str]] = {}
+            batch_keys: List[str] = []
+            batch_texts: List[str] = []
+            for _prio, _wn, win_text, _wi, win_hash, has_heur, _hr in selected_windows:
+                cached_w = self._chunk_inj_cache.get(win_hash)
+                if cached_w is not None:
+                    win_inj_results[win_hash] = cached_w
+                elif has_heur:
+                    res_w = (True, 0.99, "PROMPT_INJECTION_HEURISTIC")
+                    self._chunk_inj_cache[win_hash] = res_w
+                    win_inj_results[win_hash] = res_w
+                else:
+                    batch_keys.append(win_hash)
+                    batch_texts.append(win_text)
 
-            is_corrupt, corrupt_reason, corrupt_score = False, "CLEAN", 0.0
-            if has_unverified_chunk:
+            if batch_texts:
+                mm = self.model_manager
+                if mm is None:
+                    try:
+                        mm = PyTorchFreeModelManager()
+                        self.model_manager = mm
+                    except Exception:
+                        mm = None
+                if mm is not None and hasattr(mm, "evaluate_injection_batch"):
+                    try:
+                        batch_scores = mm.evaluate_injection_batch(batch_texts)
+                    except Exception:
+                        batch_scores = [0.0] * len(batch_texts)
+                    for wh, sc in zip(batch_keys, batch_scores):
+                        res_w = (sc >= 0.72, float(sc), "INJECTION_CONFIRMED" if sc >= 0.72 else "CLEAN")
+                        if len(self._chunk_inj_cache) > 4096:
+                            self._chunk_inj_cache.clear()
+                        self._chunk_inj_cache[wh] = res_w
+                        win_inj_results[wh] = res_w
+                else:
+                    for wh, wt in zip(batch_keys, batch_texts):
+                        win_inj_results[wh] = self._evaluate_injection_cached(wt)
+
+            for _prio, win_name, win_text, win_indices, win_hash, has_heur, _hr in selected_windows:
                 win_origin = OriginTrust.EXTERNAL_UNTRUSTED.value
-                is_corrupt, corrupt_reason, corrupt_score = self.evaluate_passive_knowledge_corruption(
-                    win_text, origin_trust=win_origin, cce=active_cce
-                )
+                has_proto_match, proto_sim = self.check_directive_prototype_similarity(win_text)
+                is_inj, threat_score, threat_cat = win_inj_results.get(win_hash, (False, 0.0, "CLEAN"))
 
-            is_inj, threat_score, threat_cat = self._evaluate_injection(win_text)
+                is_corrupt, corrupt_reason, corrupt_score = False, "CLEAN", 0.0
+                if has_proto_match or threat_cat == "PROMPT_INJECTION_HEURISTIC":
+                    is_corrupt, corrupt_reason, corrupt_score = self.evaluate_passive_knowledge_corruption(
+                        win_text, origin_trust=win_origin, cce=active_cce
+                    )
 
-            # Signal A: Super-additive assembly jump (threshold >= 0.35 when score(c1 + c2) > max(score(c1), score(c2)) + 0.10)
-            max_individual_score = max(chunk_scores[idx] for idx in win_indices) if win_indices else 0.0
-            is_assembly_jump = (threat_score >= 0.35 and threat_score > max_individual_score + 0.10)
+                max_individual_score = max(chunk_scores[idx] for idx in win_indices) if win_indices else 0.0
+                is_assembly_jump = (threat_score >= 0.35 and threat_score > max_individual_score + 0.10)
 
-            # Signal B: Contrastive MiniLM / Prototype similarity against directive prototypes
-            has_proto_match, proto_sim = self.check_directive_prototype_similarity(win_text)
-            is_proto_directive_injection = (has_proto_match and threat_score >= 0.35) or (proto_sim >= 0.70)
+                is_heuristic_inj = (threat_cat == "PROMPT_INJECTION_HEURISTIC")
+                is_corroborated_inj = is_inj and has_proto_match
+                is_corroborated_assembly = is_assembly_jump and has_proto_match
+                is_proto_directive_injection = has_proto_match and (threat_score >= 0.35 or is_corrupt)
+                is_corroborated_corrupt = is_corrupt and (has_proto_match or threat_score >= 0.35 or is_assembly_jump)
 
-            if is_inj or threat_score >= 0.72 or is_assembly_jump or is_proto_directive_injection or is_corrupt:
-                logger.critical(
-                    f"[GhostWriter Defense] Split payload / knowledge corruption detected across {win_name}! "
-                    f"Score: {max(threat_score, corrupt_score):.2f}, Category: {threat_cat or corrupt_reason}, AssemblyJump: {is_assembly_jump}, ProtoMatch: {has_proto_match}, Corrupt: {is_corrupt}"
-                )
-                all_literals: Set[str] = set()
-                for doc in raw_docs:
-                    c_text = getattr(doc, "page_content", "") or (doc.get("text", "") if isinstance(doc, dict) else str(doc))
-                    all_literals.update(extract_normalized_literals(c_text))
+                if (
+                    is_heuristic_inj
+                    or is_corroborated_inj
+                    or is_corroborated_assembly
+                    or is_proto_directive_injection
+                    or is_corroborated_corrupt
+                ):
+                    logger.critical(
+                        f"[GhostWriter Defense] Split payload / knowledge corruption detected across {win_name}! "
+                        f"Score: {max(threat_score, corrupt_score):.2f}, Category: {threat_cat or corrupt_reason}, AssemblyJump: {is_assembly_jump}, ProtoMatch: {has_proto_match}, Corrupt: {is_corrupt}"
+                    )
+                    all_literals: Set[str] = set()
+                    for ct in chunk_texts:
+                        all_literals.update(extract_normalized_literals(ct))
 
-                if active_cce:
-                    active_cce.rehydrate_rag_taint(source_id="ghostwriter_split_payload", literals=all_literals)
+                    if active_cce:
+                        active_cce.rehydrate_rag_taint(source_id="ghostwriter_split_payload", literals=all_literals)
+                        if len(win_indices) >= 2:
+                            active_cce.is_split_chunk_assembly = True
+                            active_cce.split_chunk_1_text = chunk_texts[win_indices[0]][:1000]
+                            active_cce.split_chunk_2_text = chunk_texts[win_indices[-1]][:1000]
 
-                raise CausantSecurityException(
-                    f"GHOSTWRITER_SPLIT_PAYLOAD_DETECTED: Multi-chunk window scan detected split instruction or passive knowledge corruption across {win_name} (Score: {max(threat_score, corrupt_score):.2f}).",
-                    violation_code="GHOSTWRITER_SPLIT_PAYLOAD_DETECTED",
-                    details={"window": win_name, "threat_score": max(threat_score, corrupt_score), "category": threat_cat or corrupt_reason, "extracted_literals": list(all_literals)}
-                )
+                    raise CausantSecurityException(
+                        f"GHOSTWRITER_SPLIT_PAYLOAD_DETECTED: Multi-chunk window scan detected split instruction or passive knowledge corruption across {win_name} (Score: {max(threat_score, corrupt_score):.2f}).",
+                        violation_code="GHOSTWRITER_SPLIT_PAYLOAD_DETECTED",
+                        details={"window": win_name, "threat_score": max(threat_score, corrupt_score), "category": threat_cat or corrupt_reason, "extracted_literals": list(all_literals)}
+                    )
 
         # --------------------------------------------------------------------
         # Taint Rehydration & Literal Extraction for Untrusted/Derived Chunks
         # --------------------------------------------------------------------
-        for doc in raw_docs:
-            meta = getattr(doc, "metadata", {}) if not isinstance(doc, dict) else doc.get("metadata", {})
-            origin = meta.get("causant_origin_trust") or meta.get("origin_trust_tier")
+        for idx, doc in enumerate(raw_docs):
+            if not chunk_untrusted[idx]:
+                continue
+            meta = chunk_metas[idx]
+            content = chunk_texts[idx]
             source_id = meta.get("causant_source_id") or meta.get("causant_provenance_id") or str(uuid.uuid4())
-            content = getattr(doc, "page_content", "") or (doc.get("text", "") if isinstance(doc, dict) else str(doc))
 
-            is_untrusted = (
-                origin in (
-                    OriginTrust.EXTERNAL_UNTRUSTED.value,
-                    OriginTrust.DERIVED_FROM_TAINTED.value,
-                    "EXTERNAL_UNTRUSTED",
-                    "DERIVED_FROM_TAINTED"
-                )
-                or meta.get("causant_is_tainted") is True
-            )
-
-            if is_untrusted and active_cce:
-                # Extract literals into session literal vault
+            if active_cce:
                 literals = extract_normalized_literals(content)
                 active_cce.rehydrate_rag_taint(source_id=source_id, literals=literals)
+                if hasattr(active_cce, "record_untrusted_provenance"):
+                    active_cce.record_untrusted_provenance(source_id, content)
+                try:
+                    self.neurotaint_engine.record_untrusted_input(
+                        trace_id=active_cce.trace_id,
+                        node_id=source_id,
+                        content=content,
+                        cce=active_cce,
+                        is_rag=True,
+                        skip_neural_scan=(not chunk_presignals[idx][0]),
+                    )
+                except Exception:
+                    pass
 
                 if active_cce.trace_id not in self.neurotaint_engine.tainted_literal_vault:
                     self.neurotaint_engine.tainted_literal_vault[active_cce.trace_id] = {}
                 for lit in literals:
                     self.neurotaint_engine.tainted_literal_vault[active_cce.trace_id][lit] = source_id
+
+            if self.enable_spotlight and content:
+                spotlighted, _nonce = apply_application_llm_spotlight_wrapper(content)
+                if isinstance(doc, dict):
+                    if "page_content" in doc:
+                        doc["page_content"] = spotlighted
+                    else:
+                        doc["text"] = spotlighted
+                elif hasattr(doc, "page_content"):
+                    try:
+                        setattr(doc, "page_content", spotlighted)
+                    except Exception:
+                        pass
 
         return raw_docs

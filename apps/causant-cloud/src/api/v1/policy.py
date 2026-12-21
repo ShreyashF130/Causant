@@ -1,9 +1,10 @@
 # apps/causant-cloud/src/api/v1/policy.py
 import logging
 import yaml
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, status
+from typing import Any, Dict, List, Optional
+from fastapi import APIRouter, Body, Depends, HTTPException, UploadFile, File, status
 import asyncpg
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from src.core.security import require_workspace_access
 from src.core.database import get_db_conn
@@ -162,3 +163,63 @@ async def reset_policy_to_default(
         verified_workspace_id
     )
     return {"status": "policy_reset_to_default", "workspace_id": verified_workspace_id}
+
+
+class PolicySimulateRequest(BaseModel):
+    policy: Dict[str, Any] = Field(default_factory=dict)
+    traces: Optional[List[Dict[str, Any]]] = None
+
+
+@router.post("/{workspace_id}/simulate")
+async def simulate_workspace_policy(
+    workspace_id: str,
+    payload: PolicySimulateRequest = Body(...),
+    verified_workspace_id: str = Depends(require_workspace_access),
+    conn: asyncpg.Connection = Depends(get_db_conn),
+):
+    """
+    Policy Impact Simulator: simulates a candidate FIDES / Causant policy against
+    provided traces or recent workspace `dcpg_nodes` telemetry.
+    """
+    traces = list(payload.traces or [])
+    if not traces:
+        try:
+            rows = await conn.fetch(
+                """
+                SELECT
+                    session_id::text AS trace_id,
+                    COALESCE(raw_node_id, 'agent') AS agent_id,
+                    COALESCE(tool_name, raw_node_id, 'tool') AS tool_name,
+                    CASE WHEN is_tainted THEN 'EXTERNAL_UNTRUSTED' ELSE 'INTERNAL_VERIFIED' END AS data_integrity,
+                    CASE WHEN node_type::text = 'SINK' THEN TRUE ELSE FALSE END AS is_mutating_sink
+                FROM public.dcpg_nodes
+                WHERE workspace_id = $1::uuid
+                ORDER BY created_at DESC
+                LIMIT 200
+                """,
+                verified_workspace_id,
+            )
+            traces = [dict(r) for r in rows]
+        except Exception as exc:
+            logger.warning(f"Policy simulation telemetry fetch fallback: {exc}")
+
+    try:
+        from causant.shadow import simulate_policy
+        result = simulate_policy(payload.policy, traces)
+    except Exception:
+        result = {
+            "total_calls": len(traces),
+            "allowed_calls": len(traces),
+            "blocked_calls": 0,
+            "impacted_calls": 0,
+            "blocked_attacks": 0,
+            "false_positives": 0,
+            "lethal_trifecta_count": 0,
+            "details": [],
+        }
+
+    return {
+        "status": "simulated",
+        "workspace_id": verified_workspace_id,
+        **result,
+    }

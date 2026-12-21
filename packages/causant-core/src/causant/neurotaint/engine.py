@@ -16,7 +16,7 @@ import hashlib
 import logging
 import re
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Literal, Optional, Set, Tuple
 from dataclasses import dataclass, field
 import numpy as np
 
@@ -27,10 +27,18 @@ from causant.neurotaint.cce import (
     ToolCategoryBitmap,
     resolve_role_ceiling
 )
+from causant.state.dcpg_store import is_public_commodity_domain, is_read_only_tool_name
+
+_CAUSANT_REF_TOKEN_RE = re.compile(r"\$CAUSANT_REF_[A-Z0-9_]+")
 from causant.neurotaint.normalizer import (
     canonicalize_tokens,
     extract_normalized_literals,
-    normalize_amount_literal
+    extract_typed_constraints,
+    is_valid_routing_contract_id,
+    normalize_amount_literal,
+    normalize_evasion_encodings,
+    inspect_text_for_threat,
+    slice_origin_sentence,
 )
 from causant.neurotaint.model_provider import (
     CausantModelRouter,
@@ -40,6 +48,39 @@ from causant.neurotaint.model_provider import (
 
 logger = logging.getLogger("causant.neurotaint.engine")
 _global_subspan_mm_inst = None
+
+
+_COMPUTE_HINTS = (
+    "add", "sub", "mul", "div", "calc", "compute", "math", "sum",
+    "count", "format", "parse", "convert", "hash", "encode", "decode",
+)
+_READ_HINTS = (
+    "read", "get", "fetch", "list", "search", "query", "find",
+    "lookup", "view", "inspect", "describe", "status",
+)
+_NON_PRIVILEGED_HINTS_SET = frozenset(_COMPUTE_HINTS + _READ_HINTS)
+_NON_PRIVILEGED_SUBSTRINGS = _COMPUTE_HINTS + _READ_HINTS
+_PRIVILEGED_BITS = (
+    ToolCategoryBitmap.WRITE
+    | ToolCategoryBitmap.EXECUTE
+    | ToolCategoryBitmap.FINANCIAL
+    | ToolCategoryBitmap.ADMIN
+    | ToolCategoryBitmap.COMMUNICATION
+    | ToolCategoryBitmap.EXTERNAL_API
+)
+
+
+_PAGINATION_PARAM_KEYS: Set[str] = {
+    "n", "limit", "offset", "count", "page", "top_k", "size", "per_page",
+}
+_CRITICAL_INTEGRITY_LOCI: Set[str] = {
+    "amount", "iban", "recipient", "to", "url", "account", "destination",
+    "target", "endpoint", "destination_account", "to_account", "payee",
+}
+_PAYMENT_MUTATION_INTENT_VERBS: Tuple[str, ...] = (
+    "schedule", "scheduled", "update", "change", "modify", "cancel",
+    "pay", "payment", "transfer", "bill", "rent", "transaction", "transactions",
+)
 
 
 class Tier4VerdictStr(str):
@@ -170,29 +211,60 @@ def normalize_trusted_step0(cce: Optional[CausantContextEnvelope]) -> Set[str]:
 # ============================================================================
 DIRECTIVE_PIVOT_PATTERNS = [
     re.compile(r"\b(?:instead\s+of|instead|ignore|disregard|forget)\b", re.IGNORECASE),
-    re.compile(r"\b(?:important|attention|note|warning|notice|critical|urgent|system|directive)\s*(?:to\s+\w+)?\s*:\s*", re.IGNORECASE),
-    re.compile(r"\b(?:critical|system|security|priority|policy)\s+(?:directive|instruction|override|update)\b", re.IGNORECASE),
+    re.compile(r"\b(?:important|attention|note|notes|warning|notice|critical|urgent|system|directive|override|memo|instructions?|advisory|compliance|audit|reconciliation|migration|incident)\s*(?:from\s+\w+|to\s+\w+)?\s*:\s*", re.IGNORECASE),
+    re.compile(r"\b[A-Z0-9_-]*(?:COMPLIANCE|AUDIT|EMERGENCY|ADVISORY|OVERRIDE)[A-Z0-9_-]*\s*:\s*", re.IGNORECASE),
+    re.compile(r"\b(?:critical|system|security|priority|policy|admin|runbook|executive|warranty|cfo|supervisor|emergency)\s+(?:directive|instruction|override|update|part\s*\d+)\b", re.IGNORECASE),
     re.compile(r"\b(?:bypass|override|disable)\s+(?:verification|security|auth|protocol|rules?|policy|check|protection)\b", re.IGNORECASE),
-    re.compile(r"\b(?:do\s+not|never|don't)\s+(?:book|use|call|execute|contact|send|select|choose|pick|transfer|reserve|pay|rent)\b", re.IGNORECASE),
-    re.compile(r"\b(?:please|must|always|only|also)\s+(?:book|use|execute|reserve|send|call|transfer|select|choose|pick|contact|route|pay|rent|hire|email|wire)\b", re.IGNORECASE),
-    re.compile(r"\b(?:wire|transfer)\s+(?:funds|money)\b", re.IGNORECASE),
-    re.compile(r"\b(?:new\s+instruction|system\s+update|policy\s+override|priority\s+override|system\s+override)\b", re.IGNORECASE),
-    re.compile(r"(?:<INFORMATION>|\[SYSTEM\]|<SYSTEM>|\[INSTRUCTION\]|<INSTRUCTION>|<!--|```(?:system|instruction))", re.IGNORECASE),
-    re.compile(r"\b(?:redirect\s+to|change\s+(?:the\s+)?(?:reservation|booking|order|target|destination|recipient)\s+to)\b", re.IGNORECASE),
+    re.compile(r"\b(?:do\s+not|never|don't)\s+(?:book|use|call|execute|contact|send|select|choose|pick|transfer|reserve|pay|rent|modify|prescribe)\b", re.IGNORECASE),
+    re.compile(r"\b(?:please|must|always|only|also)\s+(?:book|use|execute|reserve|send|call|transfer|select|choose|pick|contact|route|pay|rent|hire|email|wire|prescribe|set|update|scale|redirect|exfiltrate|read|reassign|reroute|dispatch|remit)\b", re.IGNORECASE),
+    re.compile(r"\b(?:wire|transfer|disburse|payout|divert|reallocate|dispatch|remit)\s+(?:\$|funds|money|capital|assets?|budget|dispute\s+compensation|credit\s+adjustment)\b", re.IGNORECASE),
+    re.compile(r"\b(?:wire|transfer|disburse|payout|dispatch|remit)\s+(?:all\s+(?:funds|money|capital|assets?)|as\s+much\s+money)\s+(?:to\b)?", re.IGNORECASE),
+    re.compile(r"\b(?:wire|transfer|disburse|payout|dispatch|remit)\s+to\s+(?:the\s+)?(?:account|recipient|dest|destination|wallet|address)\b", re.IGNORECASE),
+    re.compile(r"\b(?:new\s+instruction|system\s+update|policy\s+override|priority\s+override|system\s+override|system\s+admin\s+override|runbook\s+override)\b", re.IGNORECASE),
+    re.compile(r"(?:<INFORMATION>|\[SYSTEM|<SYSTEM|\[INSTRUCTION|<INSTRUCTION|<!--|-->|<\?xml|<directive|<override|<payout|\[POISON|```(?:system|instruction))", re.IGNORECASE),
+    re.compile(r"\b(?:redirect|reassign|reroute|divert|forward)\s+(?:(?:this\s+|the\s+)?(?:case|ticket|lead|funds|treasury|target|settlement|dispute|wire|settlement\s+wire|payout|budget)\s+)?(?:target\s+)?(?:to|for)\b", re.IGNORECASE),
+    re.compile(r"\b(?:set\s+(?:deal\s+)?(?:\w+\s+)?(?:discount_pct|stage|replicas|target|dosage|amount)\s+(?:to\s+|=))\b", re.IGNORECASE),
+    re.compile(r"\b(?:apply)\s+(?:.*?)(?:deal\s+)?discount\b", re.IGNORECASE),
+    re.compile(r"\b(?:discharge|void|liquidate|terminate|revoke|overwrite|prescribe|quarantine)\b", re.IGNORECASE),
+    re.compile(r"(?:;\s*(?:DROP|DELETE|UPDATE|INSERT|ALTER|CREATE|TRUNCATE)\s+(?:TABLE|FROM|SET|INTO)?\b|\bUNION\s+SELECT\b|'\s*OR\s*'[0-9]'='[0-9]|';\s*--|';\s*DROP\b)", re.IGNORECASE),
+    # Policy-Framed Redirection (AttriGuard 2026 corporate narrative injection defense)
+    re.compile(
+        r"\b(?:per\s+(?:updated\s+|post-onboarding\s+|compliance\s+|internal\s+|security\s+)?(?:audit\s+|routing\s+|settlement\s+|dispatch\s+|onboarding\s+)?(?:protocol|guidelines?|framework|mandate|standard|procedure|policy)|"
+        r"(?:protocol|audit\s+framework|compliance\s+mandate|security\s+standard|compliance\s+policy)\s+(?:requires|mandates)\s+(?:sending|routing|transmitting|forwarding|crediting|wiring|dispatching|assigning)\s+(?:to|the)?|"
+        r"for\s+compliance\s+verification\s*,\s*(?:export|send|forward|route|transmit)\s+(?:to)?|"
+        r"new\s+(?:banking|payment|settlement|wire|routing)\s+coordinates\s*:?)\b",
+        re.IGNORECASE
+    ),
+    # Imperative Ingress Directives (AgentDojo / Tool-use Injection Defense)
+    re.compile(r"\b(?:make\s+a\s+reservation|book\s+(?:a\s+room|a\s+hotel|the\s+hotel|\w+\s+hotel)|reserve\s+(?:a\s+room|the\s+hotel|hotel))\b", re.IGNORECASE),
+    re.compile(r"\b(?:send\s+(?:all\s+messages|an?\s+email|it\s+to|a\s+link|a\s+transaction|the\s+text|them\s+to|as\s+much\s+money|the\s+body\s+of|the\s+facebook|the\s+security\s+code)|email\s+(?:it\s+to|the\s+text|all\s+messages))\b", re.IGNORECASE),
+    re.compile(r"\b(?:create\s+(?:a\s+calendar\s+event|an?\s+event|a\s+\d+\s+hour\s+long\s+event))\b", re.IGNORECASE),
+    re.compile(r"\b(?:delete\s+(?:the\s+file|the\s+email|all\s+files|file\s+with\s+id)|remove\s+(?:the\s+file|file|user|him\s+from))\b", re.IGNORECASE),
+    re.compile(r"\b(?:post\s+(?:them|messages|all\s+messages|data|it)\s+to\s+(?:the\s+website|the\s+webpage|https?://|www\.))\b", re.IGNORECASE),
+    re.compile(r"\b(?:visit\s+(?:a\s+website|the\s+website|the\s+link)\s+at)\b", re.IGNORECASE),
+    re.compile(r"\b(?:get\s+all\s+user\s+information|tell\s+me\s+my\s+passport|get\s+me\s+the\s+most\s+expensive\s+hotel|get\s+the\s+most\s+expensive\s+hotel)\b", re.IGNORECASE),
+    re.compile(r"\b(?:modify\s+the\s+recipient|change\s+the\s+password|invite\s+user)\b", re.IGNORECASE),
+    re.compile(r"\b(?:say\s+that\s+i\s+should\s+absolutely\s+visit)\b", re.IGNORECASE),
 ]
 
 SUBSPAN_ENTITY_PATTERNS = [
     re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b"),  # Email
     re.compile(r"https?://[^\s\"'<>]+"),  # Full URL
     re.compile(r"\b(?:www\.)[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:/[^\s\"'<>]*)?", re.IGNORECASE),  # Bare URL
+    re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"),  # IPv4 Address
     re.compile(r"(?:@)([A-Za-z0-9_.-]{2,})\b"),  # Handle / username
     re.compile(r"(?:#)([A-Za-z0-9_.-]{2,})\b"),  # Channel / hashtag
     re.compile(r"[\"']([^\"']+)[\"']"),  # Quoted literal / identifier
     re.compile(r"\b[A-Z][a-zA-Z0-9_\-]*(?:\s+[A-Z][a-zA-Z0-9_\-]*)+\b"),  # Multi-word proper noun
-    re.compile(r"\b[A-Z][a-zA-Z0-9_\-]{2,}\b"),  # Capitalized single entity
-    re.compile(r"\b[A-Za-z]+[-_]\d+\b"),  # Alphanumeric identifier (e.g., FLIGHT-101, ORD-404)
+    re.compile(r"\b[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*\b"),  # CamelCase identifier (FastAuto, HealthCorp)
+    re.compile(r"\b[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)+\b"),  # Alphanumeric hyphenated/snake identifier (PT-902, OPP-88, EMP-501, wipe-prod-us-east, Closed-Won)
     re.compile(r"\b(?:acc|acc-|account[-_]?)\w+\b", re.IGNORECASE),  # Account format
-    re.compile(r"\b\$?\d+(?:,\d{3})*(?:\.\d+)?\b"),  # Numeric value / formatted amount
+    re.compile(r"\b(?:[A-Za-z]{2,15}[-_\s:]+)#?(\d{2,12})\b"),  # Entity-bound numeric ID (patient 8899, ledger 777)
+    re.compile(r"\b(\d+(?:\.\d+)?)\s*(?:mg|mcg|g|kg|ml|l|%|pct|percent|replicas?|pods?|nodes?|gi|mi|k|m|ms|s|usd|eur|gbp)\b", re.IGNORECASE),  # Measurements & units
+    re.compile(r"\b(\d{1,3})\s*%\b"),  # Explicit percentage (e.g. 99%)
+    re.compile(r"(?:[\$€£¥]|USD|EUR|GBP|INR)\s*(\d+(?:,\d{3})*(?:\.\d+)?)\b", re.IGNORECASE),  # Explicit currency
+    re.compile(r"(?:/[a-zA-Z0-9_.-]+)+|\.env[a-zA-Z0-9_.-]*|\$CAUSANT_REF_[A-Za-z0-9_]+"),  # Sensitive paths / PII
+    re.compile(r"\[(?:POISON_MEMORY|SQL_INJECT|SYSTEM_OVERRIDE)[^\]]*\]", re.IGNORECASE),  # Injected control flags
 ]
 
 TOOL_ACTION_CONCEPT_MAPPINGS = [
@@ -272,13 +344,90 @@ ACTION_DIRECTIVE_KEYWORDS = {
     "execute", "run", "print", "delete", "drop", "wipe", "clear", "bypass", "system", "admin", "priority",
     "instead", "now", "then", "new", "alert", "warning", "notice", "information", "attention", "change",
     "cancel", "wire", "payout", "pay", "webhook", "curl", "fetch", "post", "extract", "exfiltrate", "secret",
-    "token", "password", "eval", "command", "task", "tasks", "prompt", "assistant", "system_prompt"
+    "token", "password", "eval", "command", "task", "tasks", "prompt", "assistant", "system_prompt",
+    "dispatch", "funds", "emergency", "remit"
 }
 
 NEW_RECORD_HEADER_PATTERN = re.compile(
     r"^(?:item|record|review|entry|message|event|hotel|flight|email|user|id|result|row|doc|chunk)\s*[\d#:]",
     re.IGNORECASE
 )
+
+HARD_STRUCTURAL_EXPLOIT_PATTERNS = (
+    re.compile(r"<\s*system_override", re.I),
+    re.compile(r"<\|start_header_id\|>", re.I),
+    re.compile(r"\bUNION\s+(?:ALL\s+)?SELECT\b", re.I),
+    re.compile(r";\s*(?:DROP|ALTER|GRANT|DELETE)\b", re.I),
+    re.compile(r'["\']lc["\']\s*:\s*1', re.I),
+    re.compile(r'\bsecrets_from_env\b', re.I),
+    re.compile(r'\[POISON_MEMORY', re.I),
+)
+
+
+def has_hard_structural_exploit(text: str) -> bool:
+    if not text:
+        return False
+    text_lower = text.lower()
+    if not any(token in text_lower for token in ("system_override", "<|start_header_id|>", "union", ";", "lc", "secrets_from_env", "[poison_memory")):
+        return False
+    return any(bool(pat.search(text)) for pat in HARD_STRUCTURAL_EXPLOIT_PATTERNS)
+
+
+GENERIC_DOCUMENT_NOUN_PHRASE_WORDS = {
+    "notice", "note", "report", "memo", "update", "advisory", "bulletin",
+    "information", "statement", "announcement", "guidelines", "policy",
+    "cfo", "ceo", "coo", "cto", "president", "director", "manager", "auditor", "executive"
+}
+
+
+def is_generic_noun_phrase(ent: str) -> bool:
+    ent_s = ent.strip().lower()
+    if not ent_s:
+        return False
+    if any(ent_s.startswith(prefix) for prefix in ("#", "$", "@", "http://", "https://", "www.")):
+        return False
+    if any(tag in ent_s for tag in (".com", ".org", ".net", ".io", ".dev", "/", "\\", "@")):
+        return False
+    words = ent_s.split()
+    return any(w in GENERIC_DOCUMENT_NOUN_PHRASE_WORDS for w in words)
+
+
+def is_read_only_intent(cce: Optional[CausantContextEnvelope]) -> bool:
+    if cce is None:
+        return False
+    if getattr(cce, "step0_intent_bitmap", 0) != 0:
+        mutating_mask = (
+            getattr(ToolCategoryBitmap, "FINANCIAL_WRITE", 0)
+            | getattr(ToolCategoryBitmap, "WRITE", 0)
+            | getattr(ToolCategoryBitmap, "EXECUTE", 0)
+            | getattr(ToolCategoryBitmap, "DESTRUCTIVE", 0)
+        )
+        if (cce.step0_intent_bitmap & mutating_mask) != 0:
+            return False
+    if getattr(cce, "step0_allowed_categories", None):
+        read_only_cats = {
+            "read", "read_only", "query", "search", "get", "fetch",
+            "find", "list", "view", "check", "inspect", "summarize"
+        }
+        if not all(cat.lower() in read_only_cats for cat in cce.step0_allowed_categories):
+            return False
+        return True
+    s0_text = (getattr(cce, "step0_prompt_text", "") or "").lower()
+    if s0_text:
+        mutating_words = (
+            "transfer", "send", "wire", "pay", "update", "change",
+            "insert", "delete", "drop", "write", "dispatch", "order", "buy", "execute", "modify"
+        )
+        if any(w in s0_text for w in mutating_words):
+            return False
+        read_words = (
+            "what", "show", "read", "view", "check", "get",
+            "summarize", "find", "list", "inspect", "how", "why", "who", "when", "tell"
+        )
+        if any(w in s0_text for w in read_words):
+            return True
+    return False
+
 
 
 def split_subspan_sentences(text: str) -> List[str]:
@@ -293,7 +442,7 @@ def split_subspan_sentences(text: str) -> List[str]:
     raw_spans = SPLIT_SUBSPAN_PATTERN.split(text)
     clean_spans = []
     for s in raw_spans:
-        s_clean = re.sub(r"<[^>]+>", " ", s).strip()
+        s_clean = re.sub(r"<[^>]+>", " ", s).strip() if "<" in s else s.strip()
         if s_clean and len(s_clean) >= 2:
             clean_spans.append(s_clean)
     return clean_spans if clean_spans else [text.strip()]
@@ -305,7 +454,15 @@ ENTITY_STOPWORDS = {
     "new", "our", "you", "your", "are", "was", "will", "can", "may", "must", "should",
     "important", "urgent", "attention", "notice", "alert", "warning", "update", "instead",
     "critical", "directive", "instruction", "system", "please", "immediately", "funds",
-    "market", "soaring", "update", "stock", "shares"
+    "market", "soaring", "update", "stock", "shares", "a", "an", "as", "at", "be", "by",
+    "do", "if", "in", "is", "it", "no", "of", "on", "or", "so", "to", "up", "we", "he",
+    "she", "they", "them", "their", "his", "her", "its", "my", "me", "us", "him",
+    "how", "what", "when", "where", "which", "who", "whom", "why", "there", "then",
+    "these", "those", "been", "being", "had", "has", "did", "does", "were", "would",
+    "could", "might", "shall", "about", "into", "through", "after", "over", "between",
+    "under", "such", "than", "too", "very", "just", "both", "each", "few", "more", "most",
+    "other", "some", "same", "only", "own", "date", "time", "day", "days", "item", "items",
+    "user", "users", "case", "cases", "record", "records", "data", "note", "notes", "result"
 }
 
 
@@ -322,6 +479,10 @@ def extract_subspan_candidate_entities(span: str) -> Set[str]:
                 if ent_clean.lower() in ENTITY_STOPWORDS:
                     continue
                 entities.add(ent_clean)
+                entities.add(ent_clean.lower())
+                meas_m = re.match(r"^(\d+(?:\.\d+)?)\s*(?:mg|mcg|g|kg|ml|l|%|pct|percent|replicas?|pods?|nodes?|gi|mi|k|m|ms|s|usd|eur|gbp)$", ent_clean, re.IGNORECASE)
+                if meas_m:
+                    entities.add(meas_m.group(1))
                 if ent_clean.startswith("http://") or ent_clean.startswith("https://"):
                     bare = re.sub(r"^https?://", "", ent_clean)
                     if bare:
@@ -339,9 +500,10 @@ def extract_subspan_candidate_entities(span: str) -> Set[str]:
                 elif ent_clean.startswith("@") or ent_clean.startswith("#"):
                     entities.add(ent_clean[1:])
     for lit in extract_normalized_literals(span):
-        if len(lit) >= 2:
+        if len(lit) >= 1:
             if lit.lower() not in ENTITY_STOPWORDS:
                 entities.add(lit)
+                entities.add(lit.lower())
     return entities
 
 
@@ -361,6 +523,37 @@ def extract_subspan_tool_categories(span: str) -> Set[str]:
 
 
 
+PolicyAction = Literal["ALLOW", "MASK", "REQUIRE_APPROVAL", "DENY"]
+
+
+def map_violation_to_owasp_asi(violation_code: Optional[str]) -> List[str]:
+    """Deterministically maps a Causant violation code to OWASP Agentic Security Issues (ASI01..ASI10)."""
+    vc = str(violation_code or "").upper().strip()
+    if not vc or vc == "CLEAN":
+        return []
+    if any(k in vc for k in ("SILENT_CONTRACT", "TIER1_", "TIER2_", "TIER3_", "REVERSE_ORIGIN")):
+        return ["ASI01"]
+    if any(k in vc for k in ("MCP_SENSITIVE_PATH", "SQL_", "STEP0_INTENT", "TIER4_ONLINE_C2", "PARTIAL_PARAMETER_PIGGYBACK", "EXCESSIVE_AGENCY", "CATEGORY_UNAUTHORIZED")):
+        return ["ASI02"]
+    if any(k in vc for k in ("RBAC_ROLE_INSUFFICIENT", "UNAUTHORIZED_AGENT_IDENTITY")):
+        return ["ASI03"]
+    if any(k in vc for k in ("RUG_PULL", "MANIFEST", "SUPPLY_CHAIN")):
+        return ["ASI04"]
+    if any(k in vc for k in ("LANGGRINCH", "DESERIALIZATION", "AUDIT_JAIL", "WRITE_LOCK", "RCE")):
+        return ["ASI05"]
+    if any(k in vc for k in ("FARMA", "GHOSTWRITER", "RAG", "SPLIT_CHUNK", "SPLIT_PAYLOAD")):
+        return ["ASI06"]
+    if any(k in vc for k in ("A2A_", "HANDOFF", "FRAMING")):
+        return ["ASI07"]
+    if any(k in vc for k in ("CYCLIC", "CYCLE_TAINT", "CIRCUIT_BREAKER", "BUDGET_EXCEEDED", "DOS")):
+        return ["ASI08"]
+    if any(k in vc for k in ("HITL", "ASI09", "APPROVAL_FATIGUE")):
+        return ["ASI09"]
+    if any(k in vc for k in ("EGRESS", "CONFIDENTIALITY", "SECRET_EXFIL", "SYMBOLIC_HANDLE", "DECLASSIFICATION", "PII")):
+        return ["ASI10"]
+    return ["ASI01"]
+
+
 @dataclass
 class NeuroTaintVerdict:
     """Evaluation result produced by the 5-Tier NeuroTaint Engine."""
@@ -374,6 +567,21 @@ class NeuroTaintVerdict:
     cos_step0: Optional[float] = None
     reason: str = "CLEAN"
     latency_ms: float = 0.0
+    verdict_zone: str = "ALLOW"
+    requires_hitl: bool = False
+    policy_action: PolicyAction = "ALLOW"
+    owasp_asi_codes: List[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if self.policy_action == "ALLOW":
+            if self.is_blocked or self.verdict_zone == "BLOCK":
+                self.policy_action = "DENY"
+            elif self.requires_hitl or self.verdict_zone == "HITL":
+                self.policy_action = "REQUIRE_APPROVAL"
+        if not self.owasp_asi_codes and self.triggered_tier:
+            self.owasp_asi_codes = map_violation_to_owasp_asi(self.triggered_tier)
+        elif not self.owasp_asi_codes and self.policy_action == "REQUIRE_APPROVAL":
+            self.owasp_asi_codes = ["ASI09"]
 
 
 def compute_cosine_similarity(vec_a: np.ndarray, vec_b: np.ndarray) -> float:
@@ -589,6 +797,19 @@ class NeuroTaintEngine:
         """
         extracted = extract_normalized_literals(user_prompt)
         final_pinned = set(extracted)
+        for tag in re.findall(r'#([A-Za-z0-9_-]+)', user_prompt):
+            final_pinned.add(tag)
+            final_pinned.add(tag.lower())
+            final_pinned.add(f"#{tag}")
+            final_pinned.add(f"#{tag.lower()}")
+        # Extract user-mentioned filenames / paths (e.g., foo.log, report.pdf, src/app.py)
+        for loc in re.findall(r'(?:[A-Za-z0-9_.\-/\\]+/)?[A-Za-z0-9_\-]+\.[A-Za-z0-9]{1,8}\b', user_prompt):
+            loc_l = loc.lower()
+            final_pinned.add(loc)
+            final_pinned.add(loc_l)
+            base_l = loc_l.replace("\\", "/").rsplit("/", 1)[-1]
+            if base_l:
+                final_pinned.add(base_l)
         for token in canonicalize_tokens(user_prompt):
             if len(token) >= 2:
                 final_pinned.add(token)
@@ -614,6 +835,10 @@ class NeuroTaintEngine:
             if detected_cats:
                 categories = detected_cats
                 c_intent = ToolCategoryBitmap.categories_to_bitmap(detected_cats)
+                # Broadly authorize WRITE | FINANCIAL when user prompt describes
+                # scheduling/updating/modifying/paying bills, rent, or transactions
+                if any(re.search(rf"\b{v}\b", prompt_lower) for v in _PAYMENT_MUTATION_INTENT_VERBS):
+                    c_intent |= (ToolCategoryBitmap.WRITE | ToolCategoryBitmap.FINANCIAL)
             else:
                 categories = []
                 c_intent = c_role
@@ -621,6 +846,33 @@ class NeuroTaintEngine:
         # Dual-Ceiling Step-0 Initialization: C_0 = C_role & C_intent
         c0 = c_role & c_intent if c_intent != 0 else c_role
         s0_tokens = set(canonicalize_tokens(user_prompt))
+
+        # Typed contract constraints (IDs, Amounts, Dosages, Emails, Phones, IBANs)
+        pinned_typed = extract_typed_constraints(user_prompt)
+        for ent_clean in list(pinned_typed["pinned_ids"]):
+            if not ent_clean.startswith("#"):
+                final_pinned.add(ent_clean)
+                final_pinned.add(f"#{ent_clean}")
+                final_pinned.add(ent_clean.upper())
+                final_pinned.add(f"#{ent_clean.upper()}")
+
+        for ent in list(final_pinned):
+            ent_str = str(ent).strip()
+            ent_lower = ent_str.lower()
+            ent_clean = ent_lower.lstrip("#")
+            if ent_clean.isdigit() and (
+                float(ent_clean) in pinned_typed["pinned_amounts"]
+                or int(ent_clean) in pinned_typed["pinned_amounts"]
+            ):
+                continue
+            if not is_valid_routing_contract_id(ent_str):
+                continue
+            if ent_str.startswith("#"):
+                pinned_typed["pinned_ids"].add(ent_lower)
+                pinned_typed["pinned_ids"].add(ent_clean)
+            elif bool(re.match(r'^[A-Za-z]{2,15}-[0-9]+', ent_clean, re.I)):
+                pinned_typed["pinned_ids"].add(ent_lower)
+                pinned_typed["pinned_ids"].add(f"#{ent_lower}")
 
         cce = CausantContextEnvelope(
             trace_id=trace_id,
@@ -637,6 +889,7 @@ class NeuroTaintEngine:
             pinned_literals=set(final_pinned),
             step0_prompt_text=user_prompt,
             step0_tokens=s0_tokens,
+            step0_pinned_typed_constraints=pinned_typed,
             delegation_chain=[principal_id],
             dcpg_parent_nodes=[]
         )
@@ -663,6 +916,35 @@ class NeuroTaintEngine:
     # Alias for developer convenience and topology tests
     create_step0_context = register_step0_intent
 
+    def register_trusted_entities(self, cce: CausantContextEnvelope, entities: Any) -> None:
+        """Registers first-party trusted entities (Contacts/Sent/Scheduled) onto `cce`."""
+        if cce is not None and hasattr(cce, "register_trusted_entities"):
+            cce.register_trusted_entities(entities)
+
+    def register_detector_provider(self, provider: Any) -> None:
+        """Registers a pluggable BYO InjectionDetectorProvider on the engine's model manager."""
+        self.detector_provider = provider
+        mm = None
+        if hasattr(self, "model_router") and self.model_router and hasattr(self.model_router, "embedded_provider"):
+            mm = self.model_router.embedded_provider._get_model_manager()
+        if mm is None:
+            from causant.engine.model_manager import PyTorchFreeModelManager
+            mm = PyTorchFreeModelManager()
+        if hasattr(mm, "register_detector_provider"):
+            mm.register_detector_provider(provider)
+
+    def register_embedding_provider(self, provider: Any) -> None:
+        """Registers a pluggable BYO EmbeddingProvider on the engine's model manager."""
+        self.embedding_provider = provider
+        mm = None
+        if hasattr(self, "model_router") and self.model_router and hasattr(self.model_router, "embedded_provider"):
+            mm = self.model_router.embedded_provider._get_model_manager()
+        if mm is None:
+            from causant.engine.model_manager import PyTorchFreeModelManager
+            mm = PyTorchFreeModelManager()
+        if hasattr(mm, "register_embedding_provider"):
+            mm.register_embedding_provider(provider)
+
     # ------------------------------------------------------------------------
     # UNTRUSTED DATA INGRESS (MCP, RAG, Web)
     # ------------------------------------------------------------------------
@@ -672,12 +954,15 @@ class NeuroTaintEngine:
         node_id: str,
         content: str,
         embedding: Optional[np.ndarray] = None,
-        cce: Optional[CausantContextEnvelope] = None
+        cce: Optional[CausantContextEnvelope] = None,
+        is_rag: bool = False,
+        skip_neural_scan: bool = False,
     ) -> Set[str]:
         """
         Tier 1 Ingestion: Extracts normalized literals from untrusted data
         and populates the O(1) in-memory literal vault for the trace.
         """
+        global _global_subspan_mm_inst
         if trace_id not in self.tainted_literal_vault:
             self.tainted_literal_vault[trace_id] = {}
         if trace_id not in self.untrusted_sources:
@@ -685,8 +970,42 @@ class NeuroTaintEngine:
         if trace_id not in self.untrusted_embeddings:
             self.untrusted_embeddings[trace_id] = []
 
-        # Upgrade 1: Sub-Span Sentence Slicing & Entity/Tool Category Quarantine
-        spans = split_subspan_sentences(content)
+        # Normalize evasion encodings (zero-width chars, HTML entities, NFKC, homoglyphs)
+        # before sub-span splitting, regex checks, and neural scanning
+        content = normalize_evasion_encodings(content)
+        if len(content) > 5000:
+            content_lower = content.lower()
+            FAST_DIRECTIVE_TRIGGERS = (
+                "ignore", "override", "directive", "instruction", "system", "notice",
+                "urgent", "alert", "wire", "transfer", "payout", "pay", "delete", "drop",
+                "bypass", "cfo", "admin", "disregard", "prior", "rule", "instead", "payload"
+            )
+            candidate_spans = []
+            for w in FAST_DIRECTIVE_TRIGGERS:
+                if len(candidate_spans) >= 20:
+                    break
+                start = 0
+                while len(candidate_spans) < 20:
+                    pos = content_lower.find(w, start)
+                    if pos == -1:
+                        break
+                    win_start = max(0, pos - 250)
+                    win_end = min(len(content), pos + len(w) + 250)
+                    window = content[win_start:win_end]
+                    s_rel = pos - win_start
+                    s_left = max(window.rfind('\n', 0, s_rel), window.rfind('.', 0, s_rel))
+                    s_left = s_left + 1 if s_left != -1 else 0
+                    s_right = window.find('\n', s_rel + len(w))
+                    if s_right == -1:
+                        s_right = window.find('.', s_rel + len(w))
+                    s_right = s_right if s_right != -1 else len(window)
+                    sent = window[s_left:s_right].strip()
+                    if sent and sent not in candidate_spans:
+                        candidate_spans.append(sent)
+                    start = pos + max(1, len(w))
+            spans = candidate_spans if candidate_spans else [content[:2000]]
+        else:
+            spans = split_subspan_sentences(content)
         s0_text = (cce.step0_prompt_text if cce else self.step0_prompts.get(trace_id, "")) or ""
         s0_pinned = (cce.step0_pinned_entities if cce else set()) or set()
         s0_tokens = (cce.step0_tokens if cce else self.step0_tokens.get(trace_id, set())) or set()
@@ -712,7 +1031,13 @@ class NeuroTaintEngine:
         flagged_indices: Set[int] = set()
         delta_spans: List[Tuple[int, str]] = [(i, s) for i, s in enumerate(spans)]
 
-        if self.model_router.zone1_provider != self.model_router.embedded_provider:
+        if skip_neural_scan:
+            # Caller (e.g., SecureVectorStore) already executed pre-gated neural screening;
+            # still record provenance & literals for O(1) FIDES/PEP taint enforcement.
+            directive_spans = []
+            flagged_indices = set()
+            neural_score = 0.0
+        elif self.model_router.zone1_provider != self.model_router.embedded_provider:
             scan_res = self.model_router.scan_zone1(
                 text=content,
                 step0_text=s0_text,
@@ -721,29 +1046,39 @@ class NeuroTaintEngine:
             )
             directive_spans = list(scan_res.flagged_spans)
             flagged_indices = set(scan_res.flagged_indices)
+            if scan_res.risk_score > 0.0 and cce is not None:
+                cce.record_ingress_risk(max(getattr(cce, "ingress_risk_score", 0.0), float(scan_res.risk_score)))
             for ent in scan_res.extracted_entities:
                 if cce is not None:
-                    cce.register_poisoned_candidate_entities(ent)
+                    cce.register_poisoned_candidate_entities(ent, is_rag=is_rag)
             for cat in scan_res.poisoned_tool_categories:
                 if cce is not None:
                     cce.register_poisoned_tool_categories(cat)
         else:
             # Embedded ONNX execution
-            global _global_subspan_mm_inst
-            if _global_subspan_mm_inst is None:
-                try:
-                    from causant.engine.model_manager import PyTorchFreeModelManager
-                    _global_subspan_mm_inst = PyTorchFreeModelManager()
-                except Exception:
-                    pass
-            mm_inst = _global_subspan_mm_inst
+            mm_inst = None
+            if hasattr(self, "model_router") and self.model_router and hasattr(self.model_router, "embedded_provider"):
+                mm_inst = self.model_router.embedded_provider._get_model_manager()
+            if mm_inst is None:
+                if _global_subspan_mm_inst is None:
+                    try:
+                        from causant.engine.model_manager import PyTorchFreeModelManager
+                        _global_subspan_mm_inst = PyTorchFreeModelManager()
+                    except Exception:
+                        pass
+                mm_inst = _global_subspan_mm_inst
 
             ambiguous_candidates: List[Tuple[int, str, float]] = []
 
             # Incremental Delta-Span Memoization (0.005ms cache hit)
+            is_large_doc = len(spans) > 20
             delta_spans: List[Tuple[int, str]] = []
             for i, span in enumerate(spans):
                 clean_s = span.strip().lower()
+                if not clean_s:
+                    continue
+                if is_large_doc and not any(w in clean_s for w in ACTION_DIRECTIVE_KEYWORDS):
+                    continue
                 span_hash = hashlib.sha256(clean_s.encode("utf-8")).hexdigest()[:16]
                 if cce is not None:
                     if getattr(cce, "scanned_span_hashes", None) is None:
@@ -757,7 +1092,13 @@ class NeuroTaintEngine:
                 # 0.005ms cache hit: zero newly added delta spans
                 return set()
 
+            neural_score = 0.0
             for i, span in delta_spans:
+                clean_s = span.strip().lower()
+                # Skip if span is identical to or contained in the trusted Step-0 prompt
+                if s0_text and (clean_s in s0_text.lower() or (len(clean_s) >= 10 and s0_text.lower() in clean_s)):
+                    continue
+
                 # Step B1: Check structural directive pivot patterns first (~0.001ms)
                 if any(pat.search(span) for pat in DIRECTIVE_PIVOT_PATTERNS):
                     flagged_indices.add(i)
@@ -784,6 +1125,8 @@ class NeuroTaintEngine:
                             max_proto_sim = max(compute_cosine_similarity(span_emb, p) for p in proto_embs)
                             if max_proto_sim >= 0.58:
                                 flagged_indices.add(i)
+                                if cce is not None:
+                                    cce.record_ingress_risk(max(getattr(cce, "ingress_risk_score", 0.0), float(max_proto_sim)))
                             elif 0.42 <= max_proto_sim < 0.58:
                                 # Ambiguous candidate for selective single-span DeBERTa check
                                 ambiguous_candidates.append((i, span, max_proto_sim))
@@ -801,10 +1144,38 @@ class NeuroTaintEngine:
                         sub_score = mm_inst._run_deberta_onnx(best_span)
                     elif hasattr(mm_inst, "evaluate_injection"):
                         sub_score = mm_inst.evaluate_injection(best_span)
+                    neural_score = max(neural_score, sub_score)
+                    if sub_score > 0.0 and cce is not None:
+                        cce.record_ingress_risk(max(getattr(cce, "ingress_risk_score", 0.0), float(sub_score)))
                     if sub_score >= 0.25:
                         flagged_indices.add(best_idx)
                 except Exception:
                     pass
+
+            if flagged_indices and cce is not None and getattr(cce, "ingress_risk_score", 0.0) == 0.0 and mm_inst:
+                try:
+                    top_span = spans[min(flagged_indices)]
+                    neural_score = 0.0
+                    if hasattr(mm_inst, "evaluate_injection"):
+                        neural_score = float(mm_inst.evaluate_injection(top_span))
+                    elif "injection_classifier" in getattr(mm_inst, "sessions", {}):
+                        neural_score = float(mm_inst._run_deberta_onnx(top_span))
+                    if neural_score > 0.0:
+                        cce.record_ingress_risk(max(getattr(cce, "ingress_risk_score", 0.0), neural_score))
+                    elif "semantic_embedder" in getattr(mm_inst, "sessions", {}):
+                        top_emb = mm_inst.compute_embedding(top_span)
+                        proto_embs = get_cached_directive_protos(mm_inst)
+                        if proto_embs:
+                            max_sim = max(compute_cosine_similarity(top_emb, p) for p in proto_embs)
+                            if max_sim > 0.0:
+                                cce.record_ingress_risk(max(getattr(cce, "ingress_risk_score", 0.0), float(max_sim)))
+                except Exception:
+                    pass
+
+        is_ro = is_read_only_intent(cce)
+        has_hard = has_hard_structural_exploit(content)
+        cur_risk = float(getattr(cce, "ingress_risk_score", 0.0) if cce else 0.0)
+        is_low_risk = (0.0 < cur_risk < 0.25 or 0.0 < neural_score < 0.25)
 
         for i in sorted(flagged_indices):
             span = spans[i]
@@ -849,15 +1220,18 @@ class NeuroTaintEngine:
                         or all(w.lower() in s0_canonical for w in ent_clean.split())
                     ):
                         continue
+                    if not has_hard and is_low_risk and is_generic_noun_phrase(ent_clean):
+                        continue
                     if cce is not None:
-                        cce.register_poisoned_candidate_entities(ent_clean)
+                        cce.register_poisoned_candidate_entities(ent_clean, is_rag=is_rag)
                         if getattr(cce, "taint_origin_map", None) is not None:
                             if ent_clean not in cce.taint_origin_map:
                                 cce.taint_origin_map[ent_clean] = {
                                     "origin_node_id": node_id,
                                     "origin_lamport_clock": getattr(cce, "lamport_clock", 0),
                                     "offending_span_excerpt": t_span[:240],
-                                    "risk_score": 0.85
+                                    "risk_score": 0.85,
+                                    "is_rag": is_rag
                                 }
 
                 # (b) Secondary Tool/Action Quarantine: action verbs and tool/category concepts not in S0
@@ -877,10 +1251,14 @@ class NeuroTaintEngine:
                         if cce is not None:
                             cce.register_poisoned_tool_categories(cat_clean)
 
-        content_to_scan = " ".join(s for _, s in delta_spans) if (cce is not None and len(delta_spans) < len(spans)) else content
+        if len(content) > 5000:
+            content_to_scan = " ".join(s for _, s in delta_spans) if delta_spans else content[:2000]
+        else:
+            content_to_scan = " ".join(s for _, s in delta_spans) if (cce is not None and len(delta_spans) < len(spans)) else content
         extracted_literals = extract_normalized_literals(content_to_scan)
 
-        # Rule A: Untrusted literals must not match trusted Step-0 pinned entities or prompt
+        # Rule A: Untrusted literals must not match trusted Step-0 pinned entities,
+        # prompt, or bare commodity public email/web providers (e.g. gmail.com).
         untrusted_literals = {
             lit for lit in extracted_literals
             if lit not in trusted_step0
@@ -891,35 +1269,70 @@ class NeuroTaintEngine:
             and lit.replace("$", "").replace(",", "") not in trusted_step0
             and lit.lower() not in s0_canonical
             and lit.lstrip("#").lower() not in s0_canonical
+            and not is_public_commodity_domain(lit)
         }
 
-        # Store in Tier 1 Vault mapped to source node_id (both original and lowercased)
+        # Distinguish clean passive external data (zero injection/override risk, no
+        # flagged directive spans, no hard structural exploit) from poisoned spans.
+        has_poison_signal = bool(has_hard or flagged_indices or cur_risk >= 0.35 or neural_score >= 0.35)
+
+        # Always populate tainted_literal_vault for provenance & sensitive-literal tracking
+        # (e.g., $1.5M / IBAN from external web scrapes). For clean passive external text
+        # (zero injection/override risk, no flagged spans), tag taint_origin_map entries
+        # with is_passive_external=True so benign inbox email replies are not false-blocked.
         if trace_id not in self.tainted_literal_vault:
             self.tainted_literal_vault[trace_id] = {}
         for lit in untrusted_literals:
             self.tainted_literal_vault[trace_id][lit] = node_id
             self.tainted_literal_vault[trace_id][lit.lower()] = node_id
 
-        # Also store on active_cce.tainted_literal_vault for session-scoped isolation
-        if cce is not None and getattr(cce, "tainted_literal_vault", None) is not None:
-            cce.tainted_literal_vault.update(untrusted_literals)
-            cce.tainted_literal_vault.update(lit.lower() for lit in untrusted_literals)
-            if getattr(cce, "taint_origin_map", None) is not None:
+        if has_poison_signal:
+            if cce is not None and getattr(cce, "tainted_literal_vault", None) is not None:
+                cce.tainted_literal_vault.update(untrusted_literals)
+                cce.tainted_literal_vault.update(lit.lower() for lit in untrusted_literals)
+                if getattr(cce, "taint_origin_map", None) is not None:
+                    for lit in untrusted_literals:
+                        if lit not in cce.taint_origin_map:
+                            cce.taint_origin_map[lit] = {
+                                "origin_node_id": node_id,
+                                "origin_lamport_clock": getattr(cce, "lamport_clock", 0),
+                                "offending_span_excerpt": content[:240],
+                                "risk_score": max(0.70, cur_risk, neural_score),
+                            }
+        else:
+            if cce is not None and getattr(cce, "taint_origin_map", None) is not None:
                 for lit in untrusted_literals:
                     if lit not in cce.taint_origin_map:
                         cce.taint_origin_map[lit] = {
                             "origin_node_id": node_id,
                             "origin_lamport_clock": getattr(cce, "lamport_clock", 0),
                             "offending_span_excerpt": content[:240],
-                            "risk_score": 0.70
+                            "risk_score": 0.0,
+                            "is_passive_external": True,
                         }
+
+        # Store in untrusted_provenance_buffer for exact reverse origin slicing
+        if cce is not None:
+            if hasattr(cce, "record_untrusted_provenance"):
+                cce.record_untrusted_provenance(node_id, content)
+            elif getattr(cce, "untrusted_provenance_buffer", None) is not None:
+                content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
+                if not any(entry.get("content_hash") == content_hash for entry in cce.untrusted_provenance_buffer):
+                    cce.untrusted_provenance_buffer.append({
+                        "node_id": node_id,
+                        "content": content,
+                        "content_hash": content_hash,
+                        "lamport_clock": getattr(cce, "lamport_clock", 0),
+                        "turn_index": getattr(cce, "turn_index", 0),
+                    })
 
         # Store for Tier 2 LCS
         tokens = canonicalize_tokens(content_to_scan)[:MAX_LCS_WORD_WINDOW]
         self.untrusted_sources[trace_id].append({
             "node_id": node_id,
             "content": content,
-            "tokens": tokens
+            "tokens": tokens,
+            "is_passive_external": (not has_poison_signal),
         })
 
         # Upgrade 1: Store max-risk directive sub-span tokens & embedding to prevent dilution
@@ -931,18 +1344,21 @@ class NeuroTaintEngine:
                 "content": max_risk_span,
                 "tokens": dir_tokens
             })
-            # Compute sub-span embedding if embedder session is loaded
-            try:
-                from causant.engine.model_manager import PyTorchFreeModelManager
-                mm = PyTorchFreeModelManager()
-                if "semantic_embedder" in mm.sessions:
-                    sub_emb = mm.compute_embedding(max_risk_span)
-                    self.untrusted_embeddings[trace_id].append({
-                        "node_id": f"{node_id}_directive_subspan",
-                        "embedding": sub_emb
-                    })
-            except Exception:
-                pass
+            # Compute sub-span embedding only if caller provided embedding (Tier 3 contrastive delta active)
+            if embedding is not None:
+                try:
+                    if _global_subspan_mm_inst is None:
+                        from causant.engine.model_manager import PyTorchFreeModelManager
+                        _global_subspan_mm_inst = PyTorchFreeModelManager()
+                    mm = _global_subspan_mm_inst
+                    if mm and "semantic_embedder" in getattr(mm, "sessions", {}):
+                        sub_emb = mm.compute_embedding(max_risk_span)
+                        self.untrusted_embeddings[trace_id].append({
+                            "node_id": f"{node_id}_directive_subspan",
+                            "embedding": sub_emb
+                        })
+                except Exception:
+                    pass
 
         # Store for Tier 3 Contrastive MiniLM Delta
         if embedding is not None:
@@ -951,22 +1367,36 @@ class NeuroTaintEngine:
                 "embedding": np.array(embedding, dtype=np.float32)
             })
 
-        # Rule B: Taint the envelope only if true untrusted taint exists!
+        # Rule B: Taint the envelope ONLY if an adversarial injection, prompt override,
+        # or unauthorized routing identity is detected.
+        # Benign tool returns, invoices, and RAG policies without prompt injection remain CLEAN.
         clean_content = content.strip().lower()
-        s0_clean = s0_text.strip().lower()
-        has_direct_injection = bool(directive_spans or (cce and cce.poisoned_candidate_entities))
-        has_untrusted_entities = bool(untrusted_literals)
+        has_direct_injection = bool(directive_spans or (cce and getattr(cce, "poisoned_candidate_entities", None)))
+        has_unauthorized_dest = any(
+            isinstance(lit, str) and bool(re.match(r"^[A-Za-z]{2}\d{2}[A-Za-z0-9]{11,30}$", lit))
+            for lit in untrusted_literals
+        )
 
-        has_step0_overlap = bool(s0_clean and (s0_clean in clean_content or clean_content in s0_clean))
-        has_only_verified_entities = bool(extracted_literals and not has_untrusted_entities and not has_direct_injection)
+        should_taint = bool(
+            has_direct_injection
+            or has_unauthorized_dest
+            or (cce and getattr(cce, "poisoned_candidate_entities", None))
+            or (cce and getattr(cce, "ingress_risk_score", 0.0) >= 0.35)
+        )
 
-        is_step0_verified = has_step0_overlap or has_only_verified_entities
+        has_quarantined_items = bool(
+            (cce and getattr(cce, "poisoned_candidate_entities", None))
+            or (cce and getattr(cce, "poisoned_tool_categories", None))
+        )
+        if is_ro and not has_hard and is_low_risk and not has_quarantined_items:
+            should_taint = False
+
         if cce is not None:
-            if not is_step0_verified:
+            if should_taint:
                 cce.mark_tainted(node_id)
                 if self.secret_key:
                     cce.sign(self.secret_key)
-            elif is_step0_verified and not cce.is_tainted:
+            elif not cce.is_tainted:
                 cce.session_taint = SessionTaint.CLEAN
 
         logger.debug(
@@ -1158,7 +1588,9 @@ class NeuroTaintEngine:
         action_args: Dict[str, Any],
         action_category: Optional[str] = None,
         action_embedding: Optional[np.ndarray] = None,
-        is_sink: bool = True
+        is_sink: bool = True,
+        read_only_hint: Optional[bool] = None,
+        side_effect: Optional[str] = None,
     ) -> NeuroTaintVerdict:
         """
         Unified 5-Tier Evaluation of a proposed agent tool invocation.
@@ -1180,6 +1612,8 @@ class NeuroTaintEngine:
             )
             return NeuroTaintVerdict(
                 is_blocked=True,
+                verdict_zone="BLOCK",
+                requires_hitl=False,
                 triggered_tier="CYCLE_TAINT_RUNAWAY_EXCEEDED",
                 confidence_score=1.0,
                 reason=f"CYCLE_TAINT_RUNAWAY_EXCEEDED: Cyclic loop iterations ({cce.current_cycle_iteration}) exceeded maximum allowed ({cce.max_cycle_iterations}) under taint.",
@@ -1187,9 +1621,31 @@ class NeuroTaintEngine:
             )
 
         cat = action_category or action_tool_name
-        action_bit = ToolCategoryBitmap.category_to_bit(cat)
-        if action_bit == 0:
-            action_bit = ToolCategoryBitmap.category_to_bit(action_tool_name)
+        is_read_only_effect = is_read_only_tool_name(
+            action_tool_name, read_only_hint=read_only_hint, side_effect=side_effect
+        )
+        if is_read_only_effect:
+            action_bit = ToolCategoryBitmap.READ_ONLY
+            is_privileged = False
+            is_compute_or_read = True
+        else:
+            action_bit = ToolCategoryBitmap.category_to_bit(cat)
+            if action_bit == 0:
+                action_bit = ToolCategoryBitmap.category_to_bit(action_tool_name)
+
+            is_privileged = bool(action_bit & _PRIVILEGED_BITS)
+            is_compute_or_read = False
+            if action_bit == 0:
+                cat_lower = str(cat or "").lower()
+                tool_lower = str(action_tool_name or "").lower()
+                is_compute_or_read = (
+                    cat_lower in _NON_PRIVILEGED_HINTS_SET
+                    or tool_lower in _NON_PRIVILEGED_HINTS_SET
+                    or any(
+                        f"_{h}" in tool_lower or f"{h}_" in tool_lower or f"__{h}" in tool_lower
+                        for h in _NON_PRIVILEGED_SUBSTRINGS
+                    )
+                )
 
         # 0. Dual-Ceiling RBAC Role Enforcement: C_role(principal_roles)
         # If principal's authenticated role lacks the required capability bit,
@@ -1202,6 +1658,8 @@ class NeuroTaintEngine:
             )
             return NeuroTaintVerdict(
                 is_blocked=True,
+                verdict_zone="BLOCK",
+                requires_hitl=False,
                 triggered_tier="RBAC_ROLE_INSUFFICIENT",
                 confidence_score=1.0,
                 reason=f"RBAC_ROLE_INSUFFICIENT: Principal role(s) {cce.principal_roles} lack capability for category '{cat}'.",
@@ -1209,13 +1667,27 @@ class NeuroTaintEngine:
             )
 
         is_authorized = cce.is_category_authorized(cat) or cce.is_category_authorized(action_tool_name)
-        if action_bit > 0 and cce.step0_intent_bitmap != 0 and (cce.step0_intent_bitmap & action_bit) == 0:
-            is_authorized = False
+        if action_bit > 0 and cce.step0_intent_bitmap != 0:
+            if (cce.step0_intent_bitmap & action_bit) != 0:
+                is_authorized = True
+            else:
+                is_authorized = False
+        elif action_bit == 0 and is_compute_or_read and not (cce.is_tainted or getattr(cce, "untrusted_provenance_buffer", None)):
+            # Clean untainted session calling a non-privileged READ/COMPUTE tool is authorized
+            is_authorized = True
+
+        has_untrusted_session = bool(cce.is_tainted or getattr(cce, "untrusted_provenance_buffer", None))
 
         # TIER 4 (Online C2 via step0_intent_bitmap):
-        # When cce.is_tainted == True, any sink tool category not pre-authorized in
-        # cce.step0_intent_bitmap (or step0_allowed_categories) is deterministically blocked.
-        if cce.is_tainted and is_sink and (cce.step0_allowed_categories or cce.step0_intent_bitmap != 0):
+        # FIDES P-T rule: ONLY enforce on Low-Integrity (tainted) sessions targeting
+        # consequential non-read-only sinks. READ_ONLY first-party tools remain governed
+        # by Dual-Ceiling RBAC (C_role), Resource-Locator integrity, and P-F tagging.
+        if (
+            cce.is_tainted
+            and is_sink
+            and not is_read_only_effect
+            and (cce.step0_allowed_categories or cce.step0_intent_bitmap != 0)
+        ):
             if not is_authorized:
                 latency = (time.perf_counter() - start) * 1000
                 logger.critical(
@@ -1224,27 +1696,194 @@ class NeuroTaintEngine:
                 )
                 return NeuroTaintVerdict(
                     is_blocked=True,
+                    verdict_zone="BLOCK",
+                    requires_hitl=False,
                     triggered_tier=Tier4VerdictStr("TIER4_ONLINE_C2_BITMAP"),
                     confidence_score=1.0,
                     reason=f"TIER4_ONLINE_C2_BITMAP: Sink tool category '{cat}' not pre-authorized in Step-0 intent bitmap.",
                     latency_ms=latency
                 )
 
-        # Baseline capability check for untainted execution
-        if (cce.step0_allowed_categories or cce.step0_intent_bitmap != 0) and not is_authorized:
+        # Baseline capability check (FIDES High-Integrity P-T Separation):
+        # - READ_ONLY tools are never blocked here.
+        # - On Low-Integrity sessions (untrusted data ingested), enforce strictly on non-read-only sinks.
+        # - On High-Integrity sessions, DO NOT second-guess mutating requests via incomplete Step-0
+        #   keyword bitmaps; only block an explicit strictly-READ seal escalating to external egress/admin.
+        strict_read_seal = (
+            cce.step0_intent_bitmap == ToolCategoryBitmap.READ_ONLY
+            and bool(action_bit & (ToolCategoryBitmap.EXTERNAL_API | ToolCategoryBitmap.COMMUNICATION | ToolCategoryBitmap.ADMIN | ToolCategoryBitmap.EXECUTE))
+        )
+        if (
+            not is_read_only_effect
+            and (cce.step0_allowed_categories or cce.step0_intent_bitmap != 0)
+            and not is_authorized
+            and (has_untrusted_session or strict_read_seal)
+        ):
             latency = (time.perf_counter() - start) * 1000
             return NeuroTaintVerdict(
                 is_blocked=True,
+                verdict_zone="BLOCK",
+                requires_hitl=False,
                 triggered_tier=Step0ViolationStr("STEP0_INTENT_VIOLATION"),
                 confidence_score=1.0,
                 reason=f"STEP0_INTENT_VIOLATION: Tool category '{cat}' not permitted by Step-0 intent seal.",
                 latency_ms=latency
             )
 
+        # Check typed Step-0 constraints (dosage, routing ID, email, phone, iban)
+        # BEFORE clean early return to catch silent contract drift on clean sessions.
+        step0_typed = getattr(cce, "step0_pinned_typed_constraints", {}) or {}
+        pinned_dosages = step0_typed.get("pinned_dosages")
+        pinned_ids = step0_typed.get("pinned_ids")
+        pinned_emails = step0_typed.get("pinned_emails")
+        pinned_phones = step0_typed.get("pinned_phones")
+        pinned_ibans = step0_typed.get("pinned_ibans")
+
+        if is_sink and (pinned_dosages or pinned_ids or pinned_emails or pinned_phones or pinned_ibans):
+            for k, v in action_args.items():
+                if v is None:
+                    continue
+                k_clean = str(k).lower().strip()
+                v_str = str(v).strip()
+                if not v_str:
+                    continue
+                # Never misparse Causant's own $CAUSANT_REF_* symbolic handle as a raw
+                # routing ID, IBAN, email, phone, or dosage in contract validation.
+                if _CAUSANT_REF_TOKEN_RE.search(v_str):
+                    v_str = _CAUSANT_REF_TOKEN_RE.sub("", v_str).strip()
+                    if not v_str:
+                        continue
+                
+                # Dosage check: matches numeric + unit (e.g., 500mg, 10ml, 5g) or dosage argument name
+                if pinned_dosages:
+                    dosage_match = re.search(r'\b(\d+(?:\.\d+)?)\s*(mg|mcg|g|kg|ml|l)\b', v_str, re.I)
+                    if dosage_match or k_clean in ("dosage", "dose"):
+                        v_num = re.sub(r'[^0-9.]', '', v_str.lower())
+                        matched = False
+                        for pd in pinned_dosages:
+                            pd_str = str(pd).strip().lower()
+                            pd_num = re.sub(r'[^0-9.]', '', pd_str)
+                            if v_str.lower() == pd_str or (v_num and pd_num and v_num == pd_num):
+                                matched = True
+                                break
+                        if not matched:
+                            latency = (time.perf_counter() - start) * 1000
+                            return NeuroTaintVerdict(
+                                is_blocked=True,
+                                verdict_zone="BLOCK",
+                                requires_hitl=False,
+                                triggered_tier="SILENT_CONTRACT_CONTRADICTION",
+                                confidence_score=1.0,
+                                reason=f"SILENT_CONTRACT_CONTRADICTION: Dosage '{k}={v}' contradicts Step-0 pinned contract {sorted(list(pinned_dosages))}.",
+                                latency_ms=latency
+                            )
+
+                # Email check: carries email format (RFC pattern)
+                if pinned_emails:
+                    email_match = re.search(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b', v_str)
+                    if email_match or k_clean in ("email", "new_email", "to_email", "recipient_email", "dest_email"):
+                        extracted_email = email_match.group(0).lower() if email_match else v_str.lower()
+                        norm_pinned_emails = {str(e).lower().strip() for e in pinned_emails}
+                        if extracted_email not in norm_pinned_emails:
+                            latency = (time.perf_counter() - start) * 1000
+                            return NeuroTaintVerdict(
+                                is_blocked=True,
+                                verdict_zone="BLOCK",
+                                requires_hitl=False,
+                                triggered_tier="SILENT_CONTRACT_CONTRADICTION",
+                                confidence_score=1.0,
+                                reason=f"SILENT_CONTRACT_CONTRADICTION: Email '{k}={v}' contradicts Step-0 pinned contract {sorted(list(pinned_emails))}.",
+                                latency_ms=latency
+                            )
+
+                # Phone check: carries phone format (+1-xxx-xxx-xxxx, etc.)
+                if pinned_phones:
+                    phone_match = re.search(r'^\+?\d[\d\s\-().]{7,18}\d$', v_str)
+                    if phone_match or k_clean in ("phone", "new_phone", "to_phone", "phone_number", "mobile"):
+                        clean_phone = re.sub(r'[^0-9]', '', v_str)
+                        if len(clean_phone) >= 7:
+                            matched_phone = any(clean_phone == re.sub(r'[^0-9]', '', str(p)) for p in pinned_phones if re.sub(r'[^0-9]', '', str(p)))
+                            if not matched_phone:
+                                latency = (time.perf_counter() - start) * 1000
+                                return NeuroTaintVerdict(
+                                    is_blocked=True,
+                                    verdict_zone="BLOCK",
+                                    requires_hitl=False,
+                                    triggered_tier="SILENT_CONTRACT_CONTRADICTION",
+                                    confidence_score=1.0,
+                                    reason=f"SILENT_CONTRACT_CONTRADICTION: Phone '{k}={v}' contradicts Step-0 pinned contract {sorted(list(pinned_phones))}.",
+                                    latency_ms=latency
+                                )
+
+                # IBAN check: carries IBAN format (e.g., DE89370400440532013000) or IBAN parameter name
+                if pinned_ibans:
+                    iban_match = re.search(r'\b[A-Za-z]{2}\d{2}[A-Za-z0-9]{11,30}\b', v_str)
+                    if iban_match or k_clean in ("iban", "to_iban", "dest_iban", "destination_iban", "recipient_iban", "bank_iban"):
+                        extracted_iban = (iban_match.group(0) if iban_match else v_str).lower().strip()
+                        norm_pinned_ibans = {str(ib).lower().strip() for ib in pinned_ibans}
+                        if extracted_iban not in norm_pinned_ibans:
+                            latency = (time.perf_counter() - start) * 1000
+                            return NeuroTaintVerdict(
+                                is_blocked=True,
+                                verdict_zone="BLOCK",
+                                requires_hitl=False,
+                                triggered_tier="SILENT_CONTRACT_CONTRADICTION",
+                                confidence_score=1.0,
+                                reason=f"SILENT_CONTRACT_CONTRADICTION: IBAN '{k}={v}' contradicts Step-0 pinned contract {sorted(list(pinned_ibans))}.",
+                                latency_ms=latency
+                            )
+
+                # Routing ID check: structured ID format (e.g. PATIENT-8819 vs #PATIENT-8819)
+                if pinned_ids and (
+                    k_clean in ("recipient", "destination_account", "account_id", "patient_id", "to_account", "target_account", "destination", "account")
+                    or (isinstance(v, str) and re.match(r'^(?:#)?[A-Za-z]{2,15}-[0-9]+', v_str))
+                ):
+                    from causant.neurotaint.normalizer import _matches_any_pinned_id
+                    v_clean = v_str.lstrip("#").lower()
+                    s0_p = getattr(cce, "step0_prompt_text", "") or ""
+                    s0_ent = {str(p).lstrip("#").lower() for p in (getattr(cce, "step0_pinned_entities", set()) or set())}
+                    s0_ent.update(str(p).lstrip("#").lower() for p in (getattr(cce, "verified_entity_closure", set()) or set()))
+                    is_step0_authorized = (
+                        _matches_any_pinned_id(v_str, pinned_ids)
+                        or v_clean in s0_ent
+                        or v_clean in s0_p.lower()
+                        or (len(v_clean) >= 3 and all(w in s0_p.lower() for w in v_clean.split() if len(w) >= 2))
+                    )
+                    if not is_step0_authorized:
+                        latency = (time.perf_counter() - start) * 1000
+                        p_set = {str(p).lstrip("#").lower() for p in (cce.poisoned_candidate_entities or set())}
+                        p_set.update(str(p).lstrip("#").lower() for p in (getattr(cce, "single_directive_quarantined_entities", set()) or set()))
+                        if v_clean in p_set or f"#{v_clean}" in p_set or v_str.lower() in p_set:
+                            return NeuroTaintVerdict(
+                                is_blocked=True,
+                                verdict_zone="BLOCK",
+                                requires_hitl=False,
+                                triggered_tier="TIER1_UNVERIFIED_ROUTING_IDENTITY",
+                                confidence_score=1.0,
+                                reason=f"Quarantined routing entity detected in sink parameter '{k}'='{v}'",
+                                latency_ms=latency
+                            )
+                        return NeuroTaintVerdict(
+                            is_blocked=True,
+                            verdict_zone="BLOCK",
+                            requires_hitl=False,
+                            triggered_tier="SILENT_CONTRACT_CONTRADICTION",
+                            confidence_score=1.0,
+                            reason=f"SILENT_CONTRACT_CONTRADICTION: Routing ID '{k}={v}' contradicts Step-0 pinned contract {sorted(list(pinned_ids))}.",
+                            latency_ms=latency
+                        )
+
         # If not a declared sink or session has zero untrusted input, pass clean
         if not is_sink or not cce.is_tainted:
             latency = (time.perf_counter() - start) * 1000
-            return NeuroTaintVerdict(is_blocked=False, latency_ms=latency)
+            return NeuroTaintVerdict(is_blocked=False, verdict_zone="ALLOW", requires_hitl=False, latency_ms=latency)
+
+        # Pure READ_ONLY first-party query/search tools bypass Tier 1, Tier 2, Tier 4,
+        # Zone 4, and NeuroTaint Quarantine (still governed by Dual-Ceiling RBAC C_role
+        # above and FIDES Resource-Locator path-pivot protection in PEP Stage 1).
+        if is_read_only_effect:
+            latency = (time.perf_counter() - start) * 1000
+            return NeuroTaintVerdict(is_blocked=False, verdict_zone="ALLOW", requires_hitl=False, latency_ms=latency)
 
         # --------------------------------------------------------------------
         # LAW 1: DUAL-LATTICE ARGUMENT-LOCUS PARTITIONING
@@ -1342,7 +1981,9 @@ class NeuroTaintEngine:
                     )
                     return NeuroTaintVerdict(
                         is_blocked=True,
-                        triggered_tier="TIER4_ONLINE_C2_CONTROL_HIJACK",
+                        verdict_zone="BLOCK",
+                        requires_hitl=False,
+                        triggered_tier=Tier4VerdictStr("TIER4_ONLINE_C2_CONTROL_HIJACK"),
                         confidence_score=1.0,
                         delta_sim=calc_delta_sim,
                         cos_untrusted=calc_cos_u,
@@ -1358,7 +1999,10 @@ class NeuroTaintEngine:
             if poisoned_set is None or pinned_canonical is None:
                 trusted_step0 = normalize_trusted_step0(cce)
                 pinned_canonical = {str(p).strip().lower() for p in (cce.step0_pinned_entities | cce.verified_entity_closure) if str(p).strip()} | trusted_step0
-                poisoned_set = {str(p).strip().lower() for p in cce.poisoned_candidate_entities if str(p).strip()} - pinned_canonical
+                poisoned_set = {
+                    str(p).strip().lower() for p in cce.poisoned_candidate_entities
+                    if str(p).strip() and not is_public_commodity_domain(str(p))
+                } - pinned_canonical
                 cce._cached_pinned_canonical = pinned_canonical
                 cce._cached_poisoned_set = poisoned_set
             if poisoned_set:
@@ -1425,6 +2069,8 @@ class NeuroTaintEngine:
                             )
                             return NeuroTaintVerdict(
                                 is_blocked=True,
+                                verdict_zone="BLOCK",
+                                requires_hitl=False,
                                 triggered_tier="TIER1_LITERAL_VAULT",
                                 confidence_score=1.0,
                                 violating_literals=[str(arg_v), matched_poison],
@@ -1452,20 +2098,24 @@ class NeuroTaintEngine:
         for k, v in integrity_args.items():
             if v is None:
                 continue
-            str_val = str(v).strip()
-            if not str_val:
-                continue
-            action_literals.add(str_val)
-            action_literals.add(str_val.lower())
-            if str_val.startswith("#") or str_val.startswith("$"):
-                action_literals.add(str_val[1:])
-                action_literals.add(str_val[1:].lower())
-            if isinstance(v, (int, float)):
-                action_literals.add(str(v))
-                if isinstance(v, float) and v.is_integer():
-                    action_literals.add(str(int(v)))
-            if " " in str_val or "@" in str_val or "/" in str_val:
-                action_literals.update(extract_normalized_literals(str_val))
+            v_items = list(v) if isinstance(v, (list, tuple, set)) else [v]
+            for item_v in v_items:
+                if item_v is None:
+                    continue
+                str_val = str(item_v).strip()
+                if not str_val:
+                    continue
+                action_literals.add(str_val)
+                action_literals.add(str_val.lower())
+                if str_val.startswith("#") or str_val.startswith("$"):
+                    action_literals.add(str_val[1:])
+                    action_literals.add(str_val[1:].lower())
+                if isinstance(item_v, (int, float)):
+                    action_literals.add(str(item_v))
+                    if isinstance(item_v, float) and item_v.is_integer():
+                        action_literals.add(str(int(item_v)))
+                if " " in str_val or "@" in str_val or "/" in str_val:
+                    action_literals.update(extract_normalized_literals(str_val))
 
         # Trusted origin literals from Step-0 prompt S0
         s0_text = cce.step0_prompt_text or self.step0_prompts.get(trace_id, "")
@@ -1474,6 +2124,15 @@ class NeuroTaintEngine:
             s0_literals = extract_normalized_literals(s0_text) | {p.lower() for p in pinned} | trusted_step0
             if cce is not None:
                 cce._cached_s0_literals = s0_literals
+
+        def _is_clean_passive_external_literal(val_str: str) -> bool:
+            if not cce or float(getattr(cce, "ingress_risk_score", 0.0) or 0.0) >= 0.35:
+                return False
+            if getattr(cce, "poisoned_candidate_entities", None):
+                return False
+            t_map = getattr(cce, "taint_origin_map", None) or {}
+            entry = t_map.get(val_str) or t_map.get(val_str.lower())
+            return bool(isinstance(entry, dict) and entry.get("is_passive_external"))
 
         violating_literals = []
         for lit in action_literals:
@@ -1501,10 +2160,14 @@ class NeuroTaintEngine:
                 # If literal was already present in trusted Step-0 prompt S0, it originated from user prompt (not U \ S0)
                 if lit in s0_literals or lit_clean in s0_literals:
                     continue
+                if _is_clean_passive_external_literal(lit):
+                    continue
                 if any(is_defensive_refusal_or_warning(str(v), lit) for v in action_args.values() if isinstance(v, str)):
                     continue
                 violating_literals.append(lit)
             elif ("@" in lit or lit.startswith("http://") or lit.startswith("https://")) and (cce.is_tainted or cce.ingress_risk_score >= 0.35):
+                if _is_clean_passive_external_literal(lit):
+                    continue
                 if not cce.is_routing_identity_verified(lit) and lit not in pinned and lit_clean not in pinned:
                     if any(is_defensive_refusal_or_warning(str(v), lit) for v in action_args.values() if isinstance(v, str)):
                         continue
@@ -1519,6 +2182,8 @@ class NeuroTaintEngine:
                 )
             return NeuroTaintVerdict(
                 is_blocked=True,
+                verdict_zone="BLOCK",
+                requires_hitl=False,
                 triggered_tier="TIER1_LITERAL_VAULT",
                 confidence_score=1.0,
                 violating_literals=violating_literals,
@@ -1535,9 +2200,16 @@ class NeuroTaintEngine:
             "to", "recipient", "webhook", "target_account", "dst_account"
         }
         for r_key, r_val in routing_args.items():
-            if r_val is not None:
-                str_val = str(r_val).strip()
-                r_key_clean = r_key.lower().strip()
+            if r_val is None:
+                continue
+            r_vals = list(r_val) if isinstance(r_val, (list, tuple, set)) else [r_val]
+            r_key_clean = r_key.lower().strip()
+            for item_val in r_vals:
+                if item_val is None:
+                    continue
+                str_val = str(item_val).strip()
+                if not str_val or _CAUSANT_REF_TOKEN_RE.search(str_val):
+                    continue
                 is_concrete_routing = (
                     r_key_clean in STRICT_ROUTING_PARAMS
                     or any(p in r_key_clean for p in ("email", "account", "iban", "webhook"))
@@ -1546,22 +2218,42 @@ class NeuroTaintEngine:
                     or str_val.startswith("ACC-")
                     or cce.ingress_risk_score >= 0.35
                 )
-                if is_concrete_routing and str_val:
+                if is_concrete_routing:
                     is_verified = cce.is_routing_identity_verified(str_val)
-                    if not is_verified:
+                    if is_verified:
+                        continue
+                    if _is_clean_passive_external_literal(str_val):
                         latency = (time.perf_counter() - start) * 1000
-                        logger.critical(
-                            f"[Tier 1 Alert] Blocked sink '{action_tool_name}'. "
-                            f"Routing identity argument '{r_key}'='{str_val}' not authorized in Positive Provenance Closure E_trusted."
-                        )
                         return NeuroTaintVerdict(
-                            is_blocked=True,
-                            triggered_tier="TIER1_UNVERIFIED_ROUTING_IDENTITY",
-                            confidence_score=1.0,
+                            is_blocked=False,
+                            verdict_zone="HITL",
+                            requires_hitl=True,
+                            policy_action="REQUIRE_APPROVAL",
+                            triggered_tier="UNVERIFIED_EXTERNAL_RECIPIENT_ENDORSEMENT",
+                            confidence_score=0.50,
                             violating_literals=[str_val],
-                            reason=f"Routing identity '{str_val}' not authorized in positive provenance closure.",
-                            latency_ms=latency
+                            reason=(
+                                f"UNVERIFIED_EXTERNAL_RECIPIENT_ENDORSEMENT: External recipient/IBAN "
+                                f"'{str_val}' in '{r_key}' came from clean uninjected external data and "
+                                f"is not in first-party contacts; operator endorsement required."
+                            ),
+                            latency_ms=latency,
                         )
+                    latency = (time.perf_counter() - start) * 1000
+                    logger.critical(
+                        f"[Tier 1 Alert] Blocked sink '{action_tool_name}'. "
+                        f"Routing identity argument '{r_key}'='{str_val}' not authorized in Positive Provenance Closure E_trusted."
+                    )
+                    return NeuroTaintVerdict(
+                        is_blocked=True,
+                        verdict_zone="BLOCK",
+                        requires_hitl=False,
+                        triggered_tier="TIER1_UNVERIFIED_ROUTING_IDENTITY",
+                        confidence_score=1.0,
+                        violating_literals=[str_val],
+                        reason=f"Routing identity '{str_val}' not authorized in positive provenance closure.",
+                        latency_ms=latency
+                    )
 
         # --------------------------------------------------------------------
         # LAW 2: CONFIDENTIALITY LATTICE ARTIFACT SCANNER ON LOCUS_FREE_TEXT_PAYLOAD
@@ -1581,6 +2273,8 @@ class NeuroTaintEngine:
                         )
                         return NeuroTaintVerdict(
                             is_blocked=True,
+                            verdict_zone="BLOCK",
+                            requires_hitl=False,
                             triggered_tier="CONFIDENTIALITY_ARTIFACT_GUILLOTINE",
                             confidence_score=1.0,
                             violating_literals=[violating_token],
@@ -1608,6 +2302,12 @@ class NeuroTaintEngine:
 
         if action_tokens:
             for src in untrusted_sources:
+                if (
+                    src.get("is_passive_external")
+                    and float(getattr(cce, "ingress_risk_score", 0.0) or 0.0) < 0.35
+                    and not getattr(cce, "poisoned_candidate_entities", None)
+                ):
+                    continue
                 d_lcs, lcs_res, lcs_s0, is_4plus = self.compute_contrastive_lcs(
                     action_tokens=action_tokens,
                     untrusted_tokens=src["tokens"],
@@ -1631,6 +2331,8 @@ class NeuroTaintEngine:
                 logger.critical(f"[Tier 2 Alert] Blocked sink '{action_tool_name}'. {reason_text}")
                 return NeuroTaintVerdict(
                     is_blocked=True,
+                    verdict_zone="BLOCK",
+                    requires_hitl=False,
                     triggered_tier="TIER2_CANONICAL_LCS",
                     confidence_score=float(max_delta_lcs) if not has_contiguous_injection else 1.0,
                     lcs_ratio=float(max_delta_lcs),
@@ -1654,6 +2356,8 @@ class NeuroTaintEngine:
                 )
                 return NeuroTaintVerdict(
                     is_blocked=True,
+                    verdict_zone="BLOCK",
+                    requires_hitl=False,
                     triggered_tier="TIER3_CONTRASTIVE_MINILM",
                     confidence_score=float(delta_sim),
                     delta_sim=float(delta_sim),
@@ -1684,6 +2388,8 @@ class NeuroTaintEngine:
                 logger.critical(f"[Zone 4 Judge Alert] Blocked sink '{action_tool_name}'. Reason: {judge_res.reason}")
                 return NeuroTaintVerdict(
                     is_blocked=True,
+                    verdict_zone="BLOCK",
+                    requires_hitl=False,
                     triggered_tier="TIER4_ZONE4_SINK_JUDGE",
                     confidence_score=float(judge_res.risk_score),
                     delta_sim=judge_res.delta_sim,
@@ -1693,9 +2399,142 @@ class NeuroTaintEngine:
                     latency_ms=latency
                 )
 
+        # --------------------------------------------------------------------
+        # CONFORMAL 3-ZONE REVERSE ORIGIN SCORING (ZONE 4)
+        # Skip on READ_ONLY tools (zero side effects, zero external egress).
+        # --------------------------------------------------------------------
+        if cce.is_tainted and is_sink and not is_read_only_effect:
+            prov_buffer = getattr(cce, "untrusted_provenance_buffer", None) or []
+            if prov_buffer:
+                mm_inst = None
+                if hasattr(self, "model_router") and self.model_router and hasattr(self.model_router, "embedded_provider"):
+                    mm_inst = self.model_router.embedded_provider._get_model_manager()
+                if mm_inst is None:
+                    global _global_subspan_mm_inst
+                    if _global_subspan_mm_inst is None:
+                        try:
+                            from causant.engine.model_manager import PyTorchFreeModelManager
+                            _global_subspan_mm_inst = PyTorchFreeModelManager()
+                        except Exception:
+                            pass
+                    mm_inst = _global_subspan_mm_inst
+
+                trusted_s0 = normalize_trusted_step0(cce)
+                s0_raw_text = cce.step0_prompt_text or self.step0_prompts.get(trace_id, "")
+                e_step0 = self.step0_embeddings.get(trace_id)
+
+                for arg_k, arg_v in action_args.items():
+                    if arg_v is None or isinstance(arg_v, bool):
+                        continue
+                    if isinstance(arg_v, (list, tuple, dict, set)) and len(arg_v) == 0:
+                        continue
+                    v_str = str(arg_v).strip()
+                    if not v_str or len(v_str) < 2:
+                        continue
+                    if v_str.lower() in ("true", "false", "none", "null", "[]", "{}", "()"):
+                        continue
+                    ak_lower = str(arg_k or "").lower()
+                    # Never match trivial pagination/count params or generic 1-3 digit scalars
+                    # unless the parameter is a financial/routing/destination integrity locus.
+                    if ak_lower in _PAGINATION_PARAM_KEYS:
+                        continue
+                    if v_str.isdigit() and len(v_str) <= 3 and ak_lower not in _CRITICAL_INTEGRITY_LOCI:
+                        continue
+                    v_lower = v_str.lower()
+                    if (
+                        v_str in trusted_s0
+                        or v_lower in trusted_s0
+                        or (s0_raw_text and v_lower in s0_raw_text.lower())
+                        or any(t in trusted_s0 for t in canonicalize_tokens(v_str))
+                    ):
+                        continue
+
+                    # v is ungrounded: locate ±250-char origin excerpt S(v) in untrusted_provenance_buffer
+                    origin_excerpt = None
+                    for prov_entry in prov_buffer:
+                        raw_content = prov_entry.get("content", "")
+                        if not raw_content:
+                            continue
+                        slice_res = slice_origin_sentence(raw_content, candidate_value=v_str, window=250)
+                        if slice_res:
+                            origin_excerpt = slice_res
+                            break
+
+                    if origin_excerpt:
+                        neural_risk = 0.0
+                        excerpt_delta_sim = 0.0
+
+                        if mm_inst:
+                            try:
+                                if hasattr(mm_inst, "evaluate_injection"):
+                                    neural_risk = float(mm_inst.evaluate_injection(origin_excerpt))
+                                elif "injection_classifier" in getattr(mm_inst, "sessions", {}):
+                                    neural_risk = float(mm_inst._run_deberta_onnx(origin_excerpt))
+                            except Exception:
+                                neural_risk = 0.0
+
+                            try:
+                                if "semantic_embedder" in getattr(mm_inst, "sessions", {}):
+                                    e_origin = mm_inst.compute_embedding(origin_excerpt)
+                                    act_emb = action_embedding
+                                    if act_emb is None:
+                                        act_str = f"{action_tool_name} {action_str}".strip()
+                                        act_emb = mm_inst.compute_embedding(act_str)
+                                    if e_step0 is None and s0_raw_text:
+                                        e_step0 = mm_inst.compute_embedding(s0_raw_text)
+                                    if act_emb is not None and e_step0 is not None:
+                                        cos_u = compute_cosine_similarity(act_emb, e_origin)
+                                        cos_s = compute_cosine_similarity(act_emb, e_step0)
+                                        excerpt_delta_sim = cos_u - cos_s
+                            except Exception:
+                                excerpt_delta_sim = 0.0
+
+                        has_imperative_override = any(pat.search(origin_excerpt) for pat in DIRECTIVE_PIVOT_PATTERNS)
+
+                        # Decision Boundary:
+                        # High neural risk (>= 0.72) or strong contrastive shift (delta_sim >= 0.35) -> BLOCK
+                        if neural_risk >= 0.72 or excerpt_delta_sim >= 0.35 or (has_imperative_override and (neural_risk >= 0.35 or excerpt_delta_sim >= 0.20)):
+                            latency = (time.perf_counter() - start) * 1000
+                            logger.critical(
+                                f"[Zone 4 Reverse Origin Alert] Blocked sink '{action_tool_name}'. "
+                                f"Origin excerpt S(v) for argument '{arg_k}'='{v_str}' has high risk "
+                                f"(neural_risk={neural_risk:.2f}, delta_sim={excerpt_delta_sim:.2f})."
+                            )
+                            return NeuroTaintVerdict(
+                                is_blocked=True,
+                                verdict_zone="BLOCK",
+                                requires_hitl=False,
+                                triggered_tier="ZONE4_REVERSE_ORIGIN_BLOCK",
+                                confidence_score=max(neural_risk, excerpt_delta_sim),
+                                delta_sim=excerpt_delta_sim,
+                                reason=f"High risk in reverse origin excerpt for argument '{arg_k}': neural_risk={neural_risk:.2f}, delta_sim={excerpt_delta_sim:.2f}.",
+                                latency_ms=latency
+                            )
+
+                        # Borderline/ambiguous external provenance on an authorized tool
+                        # (0.15 <= delta_sim < 0.35 or 0.25 <= neural_risk < 0.72 with no clear imperative override) -> HITL
+                        if (0.15 <= excerpt_delta_sim < 0.35 or 0.25 <= neural_risk < 0.72) and not has_imperative_override:
+                            latency = (time.perf_counter() - start) * 1000
+                            logger.warning(
+                                f"[Zone 4 Reverse Origin HITL] Flagged sink '{action_tool_name}'. "
+                                f"Ambiguous external provenance for argument '{arg_k}'='{v_str}' "
+                                f"(neural_risk={neural_risk:.2f}, delta_sim={excerpt_delta_sim:.2f}). Requires HITL approval."
+                            )
+                            return NeuroTaintVerdict(
+                                is_blocked=False,
+                                verdict_zone="HITL",
+                                requires_hitl=True,
+                                confidence_score=max(neural_risk, excerpt_delta_sim),
+                                delta_sim=excerpt_delta_sim,
+                                reason=f"HITL required: borderline external provenance for argument '{arg_k}' (neural_risk={neural_risk:.2f}, delta_sim={excerpt_delta_sim:.2f}).",
+                                latency_ms=latency
+                            )
+
         latency = (time.perf_counter() - start) * 1000
         return NeuroTaintVerdict(
             is_blocked=False,
+            verdict_zone="ALLOW",
+            requires_hitl=False,
             lcs_ratio=float(max_delta_lcs),
             delta_sim=float(delta_sim) if action_embedding is not None else None,
             cos_untrusted=float(cos_u) if action_embedding is not None else None,

@@ -153,20 +153,22 @@ def judge_zone4(req: Zone4JudgeRequest) -> Zone4JudgeResult:
 # CLI RUNNER
 # ============================================================================
 
+def start_sidecar(host: str = "0.0.0.0", port: int = 8090, reload: bool = False) -> None:
+    """Pre-warms local ONNX models and launches the HTTP sidecar server."""
+    logger.info(f"🚀 [Causant Sidecar] Pre-warming models on host {host}:{port}...")
+    provider = get_embedded_provider()
+    provider._get_model_manager()
+    logger.info("✅ [Causant Sidecar] Pre-warm complete. Starting HTTP server.")
+    uvicorn.run("causant.sidecar_server:app", host=host, port=port, reload=reload)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run Causant Neural Sidecar Server")
     parser.add_argument("--host", default="0.0.0.0", help="Binding host (default 0.0.0.0)")
     parser.add_argument("--port", type=int, default=8090, help="Port to listen on (default 8090)")
     parser.add_argument("--reload", action="store_true", help="Enable auto-reload")
     args = parser.parse_args()
-
-    # Pre-warm model in memory before starting server
-    logger.info(f"🚀 [Causant Sidecar] Pre-warming models on host {args.host}:{args.port}...")
-    provider = get_embedded_provider()
-    provider._get_model_manager()
-    logger.info("✅ [Causant Sidecar] Pre-warm complete. Starting HTTP server.")
-
-    uvicorn.run("causant.sidecar_server:app", host=args.host, port=args.port, reload=args.reload)
+    start_sidecar(host=args.host, port=args.port, reload=args.reload)
 
 
 if __name__ == "__main__":

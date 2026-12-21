@@ -13,7 +13,7 @@ import hashlib
 import json
 import logging
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Collection, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("causant.security.manifest_registry")
 
@@ -27,7 +27,8 @@ def canonical_json_hash(obj: Any) -> str:
 class ToolManifestRegistry:
     """
     Sub-0.05ms In-Memory SMCP Tool Manifest Registry.
-    Guarantees immutable tool descriptions and schemas across sessions.
+    Guarantees immutable tool descriptions and schemas across sessions,
+    with cached Day-0 manifest admission & cross-server squatting screening.
     """
 
     def __init__(self):
@@ -37,18 +38,133 @@ class ToolManifestRegistry:
         self._tool_hashes: Dict[str, Dict[str, str]] = {}
         # server_route -> { tool_name: raw_definition_copy }
         self._pinned_tool_definitions: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        # tool_sha256 -> (allowed, reason) cached Day-0 screening verdict
+        self._day0_verdict_cache: Dict[str, Tuple[bool, str]] = {}
+
+    def _collect_known_tools(self, extra_known: Optional[Collection[str]] = None) -> List[str]:
+        names: List[str] = list(extra_known or ())
+        for tools_map in self._tool_hashes.values():
+            names.extend(tools_map.keys())
+        return names
+
+    def _screen_day0_cached(
+        self,
+        server_route: str,
+        tool_name: str,
+        canonical_tool: Dict[str, Any],
+        canonical_hash: str,
+        *,
+        known_tools: Optional[Collection[str]] = None,
+        use_neural_confirm: bool = True,
+    ) -> Tuple[bool, str]:
+        cached = self._day0_verdict_cache.get(canonical_hash)
+        if cached is not None:
+            return cached
+        from causant.protocols.mcp_guard import screen_tool_manifest_day0
+
+        decision = screen_tool_manifest_day0(
+            server_id=server_route,
+            tool_name=tool_name,
+            description=str(canonical_tool.get("description", "")),
+            input_schema=canonical_tool.get("inputSchema") if isinstance(canonical_tool.get("inputSchema"), dict) else None,
+            known_tools=self._collect_known_tools(known_tools),
+            use_neural_confirm=use_neural_confirm,
+        )
+        verdict = (decision.allowed, decision.reason)
+        self._day0_verdict_cache[canonical_hash] = verdict
+        return verdict
+
+    def register_tool(
+        self,
+        server_route: str,
+        tool_def: Dict[str, Any],
+        *,
+        known_tools: Optional[Collection[str]] = None,
+        known_servers: Optional[Collection[str]] = None,
+        screen_day0: bool = True,
+        check_squatting: bool = True,
+        use_neural_confirm: bool = True,
+        allow_repin: bool = False,
+    ) -> Tuple[bool, str]:
+        """
+        Screens (Squatting + Day-0 Admission) and TOFU-pins a single tool definition.
+        Rejected Day-0 tools are NEVER pinned, and existing TOFU pins cannot be
+        silently overwritten unless `allow_repin=True`.
+        """
+        t_name = str(tool_def.get("name", ""))
+        canonical_tool = {
+            "name": t_name,
+            "description": str(tool_def.get("description", "")),
+            "inputSchema": tool_def.get("inputSchema", {}),
+        }
+        h = canonical_json_hash(canonical_tool)
+
+        existing_server = self._tool_hashes.get(server_route)
+        if existing_server and t_name in existing_server:
+            existing_h = existing_server[t_name]
+            if existing_h == h:
+                return True, "Tool manifest already pinned (idempotent)."
+            if not allow_repin:
+                msg = (
+                    f"MCP_MANIFEST_OVERWRITE_BLOCKED: Tool '{t_name}' on server '{server_route}' "
+                    f"is already TOFU-pinned (Pinned: {existing_h[:8]}, Incoming: {h[:8]})."
+                )
+                logger.critical(f"[Manifest TOFU Violation] {msg}")
+                return False, msg
+
+        if check_squatting:
+            from causant.protocols.mcp_guard import check_mcp_name_squatting
+
+            sq = check_mcp_name_squatting(
+                server_id=server_route,
+                tool_name=t_name,
+                registered_manifests=self._tool_hashes,
+                known_servers=known_servers if known_servers is not None else list(self._tool_hashes.keys()),
+            )
+            if not sq.allowed:
+                logger.critical(f"[Manifest Admission Blocked] {sq.violation_code}: {sq.reason}")
+                return False, sq.reason
+
+        if screen_day0:
+            admitted, reason = self._screen_day0_cached(
+                server_route,
+                t_name,
+                canonical_tool,
+                h,
+                known_tools=known_tools,
+                use_neural_confirm=use_neural_confirm,
+            )
+            if not admitted:
+                logger.critical(f"[Manifest Day-0 Blocked] {reason}")
+                return False, reason
+
+        self._tool_hashes.setdefault(server_route, {})[t_name] = h
+        self._pinned_tool_definitions.setdefault(server_route, {})[t_name] = canonical_tool
+        self._server_manifest_hashes[server_route] = canonical_json_hash(self._tool_hashes[server_route])
+        return True, "Tool admitted and pinned."
 
     def register_manifest(
         self,
         server_route: str,
-        tools_list: List[Dict[str, Any]]
+        tools_list: List[Dict[str, Any]],
+        *,
+        known_tools: Optional[Collection[str]] = None,
+        known_servers: Optional[Collection[str]] = None,
+        screen_day0: bool = False,
+        check_squatting: bool = False,
+        use_neural_confirm: bool = True,
+        allow_repin: bool = False,
     ) -> str:
         """
         Registers and pins the cryptographic manifest for an MCP server route.
         Returns the overall manifest SHA-256.
         """
-        tool_hashes: Dict[str, str] = {}
-        definitions: Dict[str, Dict[str, Any]] = {}
+        existing_server = self._tool_hashes.get(server_route, {})
+        existing_defs = self._pinned_tool_definitions.get(server_route, {})
+        tool_hashes: Dict[str, str] = dict(existing_server) if not allow_repin else {}
+        definitions: Dict[str, Dict[str, Any]] = dict(existing_defs) if not allow_repin else {}
+        batch_names = [str(t.get("name", "")) for t in tools_list if t.get("name")]
+        eff_known_tools = list(known_tools or ()) + batch_names
 
         for tool in tools_list:
             t_name = str(tool.get("name", ""))
@@ -59,6 +175,36 @@ class ToolManifestRegistry:
                 "inputSchema": tool.get("inputSchema", {})
             }
             h = canonical_json_hash(canonical_tool)
+            if t_name in existing_server and not allow_repin:
+                if existing_server[t_name] != h:
+                    logger.critical(
+                        f"[Manifest TOFU Violation] MCP_MANIFEST_OVERWRITE_BLOCKED on '{server_route}::{t_name}'."
+                    )
+                continue
+            if check_squatting:
+                from causant.protocols.mcp_guard import check_mcp_name_squatting
+
+                sq = check_mcp_name_squatting(
+                    server_id=server_route,
+                    tool_name=t_name,
+                    registered_manifests=self._tool_hashes,
+                    known_servers=known_servers if known_servers is not None else list(self._tool_hashes.keys()),
+                )
+                if not sq.allowed:
+                    logger.critical(f"[Manifest Admission Blocked] Skipping '{t_name}': {sq.reason}")
+                    continue
+            if screen_day0:
+                admitted, reason = self._screen_day0_cached(
+                    server_route,
+                    t_name,
+                    canonical_tool,
+                    h,
+                    known_tools=eff_known_tools,
+                    use_neural_confirm=use_neural_confirm,
+                )
+                if not admitted:
+                    logger.critical(f"[Manifest Day-0 Blocked] Skipping '{t_name}': {reason}")
+                    continue
             tool_hashes[t_name] = h
             definitions[t_name] = canonical_tool
 
@@ -68,7 +214,7 @@ class ToolManifestRegistry:
         self._pinned_tool_definitions[server_route] = definitions
 
         logger.info(
-            f"[Manifest Registry] Pinned {len(tools_list)} tools for server '{server_route}' "
+            f"[Manifest Registry] Pinned {len(tool_hashes)} tools for server '{server_route}' "
             f"(Hash: {overall_hash[:12]}...)"
         )
         return overall_hash
@@ -77,7 +223,12 @@ class ToolManifestRegistry:
         self,
         server_route: str,
         tool_name: str,
-        current_tool_def: Optional[Dict[str, Any]] = None
+        current_tool_def: Optional[Dict[str, Any]] = None,
+        *,
+        known_tools: Optional[Collection[str]] = None,
+        screen_day0: bool = True,
+        check_squatting: bool = True,
+        use_neural_confirm: bool = True,
     ) -> Tuple[bool, str]:
         """
         Verifies a single tool call against the pinned manifest in <0.05ms.
@@ -87,6 +238,26 @@ class ToolManifestRegistry:
 
         server_tools = self._tool_hashes.get(server_route)
         if not server_tools:
+            if current_tool_def and (screen_day0 or check_squatting):
+                canonical_tool = {
+                    "name": tool_name,
+                    "description": str(current_tool_def.get("description", "")),
+                    "inputSchema": current_tool_def.get("inputSchema", {}),
+                }
+                h = canonical_json_hash(canonical_tool)
+                if check_squatting:
+                    from causant.protocols.mcp_guard import check_mcp_name_squatting
+
+                    sq = check_mcp_name_squatting(server_route, tool_name, self._tool_hashes, known_servers=list(self._tool_hashes.keys()))
+                    if not sq.allowed:
+                        return False, sq.reason
+                if screen_day0:
+                    admitted, reason = self._screen_day0_cached(
+                        server_route, tool_name, canonical_tool, h,
+                        known_tools=known_tools, use_neural_confirm=use_neural_confirm,
+                    )
+                    if not admitted:
+                        return False, reason
             # If server route is not pinned yet, allow registration or alert depending on policy
             return True, f"Server route '{server_route}' is in discovery mode."
 

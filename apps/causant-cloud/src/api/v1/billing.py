@@ -68,12 +68,13 @@ async def get_workspace_usage(
     
     events_count = await conn.fetchval(
         """
-        SELECT COUNT(*) 
-        FROM telemetry_events 
-        WHERE org_id = $1 AND timestamp >= $2
+        SELECT COUNT(*)
+        FROM public.telemetry_sessions ts
+        JOIN public.workspaces w ON ts.workspace_id = w.workspace_id
+        WHERE w.org_id = $1 AND ts.created_at >= $2
         """,
         org_id, current_month_start
-    )
+    ) or 0
 
     # 3. Apply Enforcement Logic
     limit = FREE_TIER_EVENT_LIMIT if plan_type == "FREE" else None
@@ -101,27 +102,35 @@ async def create_checkout_session(
     Generates a secure Stripe Checkout URL. 
     The Next.js frontend redirects the user to this URL when they click "Upgrade".
     """
-    # Note: In a real implementation, you query your DB for the Stripe Customer ID
-    # and pass it to Stripe. For now, we simulate the session generation.
-    
-    """
+    stripe_key = os.getenv("STRIPE_SECRET_KEY", "").strip()
+    if not stripe_key:
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail="Stripe billing is not configured: STRIPE_SECRET_KEY is unset.",
+        )
+
     try:
+        import stripe
+        stripe.api_key = stripe_key
         session = stripe.checkout.Session.create(
-            payment_method_types=['card'],
+            payment_method_types=["card"],
             line_items=[{
-                'price': os.getenv('STRIPE_PRO_PRICE_ID'),
-                'quantity': 1,
+                "price": os.getenv("STRIPE_PRO_PRICE_ID"),
+                "quantity": 1,
             }],
-            mode='subscription',
+            mode="subscription",
             success_url=request.success_url,
             cancel_url=request.cancel_url,
-            client_reference_id=verified_workspace_id, # Crucial: Maps the payment back to the workspace
+            client_reference_id=verified_workspace_id,
         )
         return {"checkout_url": session.url}
+    except ImportError:
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail="Stripe SDK is not installed on this server.",
+        )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
-    """
-    return {"checkout_url": "https://checkout.stripe.com/pay/cs_test_mocked_url_for_now"}
 
 # ==========================================
 # 3. STRIPE WEBHOOK (The Source of Truth)

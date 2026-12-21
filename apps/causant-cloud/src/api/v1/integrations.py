@@ -2,12 +2,47 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, HttpUrl
 import asyncpg
+from typing import Optional, Dict, Any
 
 from src.core.security import verify_supabase_jwt, require_workspace_access
 from src.core.database import get_db_conn
 from src.core.crypto import encrypt_vault_secret
+from src.api.v1.workspaces import (
+    WorkspaceIntegrationsSchema,
+    TestIntegrationRequest,
+    get_workspace_integrations,
+    save_workspace_integrations,
+    test_integrations_endpoint,
+)
 
 router = APIRouter(prefix="/integrations", tags=["Integrations"])
+
+
+@router.get("/{workspace_id}")
+async def get_workspace_integrations_alias(
+    workspace_id: str,
+    verified_ws: str = Depends(require_workspace_access),
+):
+    return await get_workspace_integrations(verified_ws)
+
+
+@router.post("/{workspace_id}")
+async def save_workspace_integrations_alias(
+    workspace_id: str,
+    req: WorkspaceIntegrationsSchema,
+    verified_ws: str = Depends(require_workspace_access),
+):
+    saved = await save_workspace_integrations(verified_ws, req.model_dump())
+    return {"ok": True, "integrations": saved}
+
+
+@router.post("/{workspace_id}/test")
+async def test_workspace_integrations_alias(
+    workspace_id: str,
+    req: TestIntegrationRequest,
+    verified_ws: str = Depends(require_workspace_access),
+):
+    return await test_integrations_endpoint(verified_ws, req)
 
 class SplunkConfigSchema(BaseModel):
     splunk_hec_url: str
