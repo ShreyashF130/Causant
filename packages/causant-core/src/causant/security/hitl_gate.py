@@ -104,7 +104,7 @@ class CryptographicHITLGate:
                 raise RuntimeError(
                     "CAUSANT_HITL_SECRET (or CAUSANT_HMAC_SECRET) must be configured when CAUSANT_ENV=production."
                 )
-            logger.warning(
+            logger.debug(
                 "[HITL Gate] CAUSANT_HITL_SECRET is unset; falling back to default development secret."
             )
             env_secret = DEFAULT_HITL_TEST_SECRET

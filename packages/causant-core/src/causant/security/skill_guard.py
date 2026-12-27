@@ -22,6 +22,7 @@ import unicodedata
 from dataclasses import asdict, dataclass, field
 from typing import Any, Collection, Dict, List, Optional, Set, Tuple
 
+from causant.server.event_client import emit_control_plane_event
 from causant.state.backend import StateBackend, resolve_store_backend
 
 SKILL_RUG_PULL = "SKILL_SUPPLY_CHAIN_RUG_PULL"
@@ -123,6 +124,15 @@ class SkillSupplyChainGuard:
                     declared_tools=dec_tools,
                 )
                 self._audit_log.append(res)
+                emit_control_plane_event({
+                    "agent_id": "skill_loader",
+                    "tool_name": f"skill_load:{sid}",
+                    "category": "SKILL_SUPPLY_CHAIN",
+                    "disposition": "DENY",
+                    "violation_code": SKILL_RUG_PULL,
+                    "asi_codes": ["ASI04"],
+                    "reason": res.reason,
+                })
                 return res
 
         # 2. Hidden Unicode zero-width / bidirectional Trojan-Source smuggling
@@ -160,6 +170,15 @@ class SkillSupplyChainGuard:
             )
             with self._lock:
                 self._audit_log.append(res)
+            emit_control_plane_event({
+                "agent_id": "skill_loader",
+                "tool_name": f"skill_load:{sid}",
+                "category": "SKILL_SUPPLY_CHAIN",
+                "disposition": "DENY",
+                "violation_code": SKILL_TOXIC_CONTENT,
+                "asi_codes": ["ASI04"],
+                "reason": res.reason,
+            })
             return res
 
         # Clean skill -> pin immutably (TOFU)

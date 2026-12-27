@@ -28,16 +28,27 @@ class SiemEventDispatcher:
 
     def __init__(self, db_pool: Optional[asyncpg.Pool] = None):
         self.pool = db_pool
-        self.dashboard_base_url = os.getenv("CAUSANT_DASHBOARD_URL", "http://localhost:3000")
-        self.cloud_base_url = os.getenv("CAUSANT_CLOUD_URL", "http://localhost:8000")
-        self.hmac_secret = os.getenv("CAUSANT_HMAC_SECRET", "causant_sovereign_secret")
+        self.dashboard_base_url = os.getenv("CAUSANT_DASHBOARD_URL", "http://localhost:3000").rstrip("/")
+        self.cloud_base_url = os.getenv("CAUSANT_CLOUD_URL", "http://localhost:8000").rstrip("/")
+        self.hmac_secret = os.getenv("CAUSANT_HMAC_SECRET", "").strip()
+
+    def _decrypt_webhook_field(self, value: Optional[str]) -> str:
+        import base64
+        if not value:
+            return ""
+        if not value.startswith("enc_v1:"):
+            return value
+        raw = base64.urlsafe_b64decode(value[len("enc_v1:"):].encode("ascii"))
+        return decrypt_vault_secret(raw[12:], raw[:12])
 
     def generate_approval_token(self, session_id: str, tool_name: str) -> str:
-        """Generates a cryptographic 1-click override token."""
+        """Generates a cryptographic override token using CAUSANT_HMAC_SECRET (never hardcoded)."""
+        if not self.hmac_secret:
+            raise RuntimeError("CAUSANT_HMAC_SECRET is required to sign approval tokens.")
         return hmac.new(
             self.hmac_secret.encode("utf-8"),
             f"{session_id}:{tool_name}:OVERRIDE".encode("utf-8"),
-            hashlib.sha256
+            hashlib.sha256,
         ).hexdigest()
 
     def format_slack_block_kit(self, event_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -54,9 +65,11 @@ class SiemEventDispatcher:
         literals = event_data.get("tainted_literals_matched", [])
         literals_text = ", ".join([f"`{x}`" for x in literals]) if literals else "_None_"
 
-        approval_token = self.generate_approval_token(session_id, tool_name)
-        graph_url = f"{self.dashboard_base_url}/forensics/{session_id}"
-        approval_url = f"{self.cloud_base_url}/api/v1/mcp/approve?token={approval_token}&session={session_id}&tool={tool_name}"
+        challenge_id = event_data.get("challenge_id") or session_id
+        org_slug = event_data.get("org_slug") or "default"
+        workspace_slug = event_data.get("workspace_slug") or event_data.get("workspace_id") or "default"
+        graph_url = f"{self.dashboard_base_url}/{org_slug}/{workspace_slug}/threat-graph?challenge_id={challenge_id}"
+        approval_url = graph_url
 
         return {
             "text": f"🚨 Causant Security Alert: Blocked {tool_name} [{tier_triggered}]",
@@ -127,14 +140,18 @@ class SiemEventDispatcher:
                     return
 
                 async with httpx.AsyncClient(timeout=3.0) as client:
-                    # 1. Slack Webhook Dispatch
+                    # 1. Slack Webhook Dispatch (decrypt at rest)
                     if integration.get("is_slack_enabled") and integration.get("slack_webhook_url"):
-                        slack_payload = self.format_slack_block_kit(event_data)
-                        await client.post(integration["slack_webhook_url"], json=slack_payload)
+                        slack_url = self._decrypt_webhook_field(integration["slack_webhook_url"])
+                        if slack_url:
+                            slack_payload = self.format_slack_block_kit(event_data)
+                            await client.post(slack_url, json=slack_payload)
 
-                    # 2. Generic JSON Webhook Dispatch
+                    # 2. Generic JSON Webhook Dispatch (decrypt at rest)
                     if integration.get("is_generic_webhook_enabled") and integration.get("generic_webhook_url"):
-                        await client.post(integration["generic_webhook_url"], json={"causant_event": event_data})
+                        generic_url = self._decrypt_webhook_field(integration["generic_webhook_url"])
+                        if generic_url:
+                            await client.post(generic_url, json={"causant_event": event_data})
 
                     # 3. Splunk HEC Dispatch
                     if integration.get("is_splunk_enabled") and integration.get("splunk_hec_url"):

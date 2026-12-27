@@ -196,12 +196,17 @@ async def bootstrap_new_tenant(
             else:
                 org_id = new_org_id
 
-        # Upsert Owner membership
-        await client.post(
+        # Upsert Owner membership and verify persistence
+        mem_ins = await client.post(
             "/rest/v1/organization_members",
             json={"org_id": str(org_id), "user_id": str(user_id), "role": "OWNER"},
-            headers={"Prefer": "resolution=ignore-duplicates"}
+            headers={"Prefer": "resolution=merge-duplicates,return=representation"}
         )
+        if mem_ins.status_code not in (200, 201, 204):
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Failed to register OWNER membership: {mem_ins.text}"
+            )
 
         # Query or provision default workspace
         ws_res = await client.get(f"/rest/v1/workspaces?org_id=eq.{org_id}&slug=eq.prod&limit=1")
@@ -275,14 +280,6 @@ async def get_user_workspaces(
         memberships = mem_res.json() if mem_res.status_code == 200 and isinstance(mem_res.json(), list) else []
 
         org_ids = [m["org_id"] for m in memberships if "org_id" in m]
-
-        # Step B: If no memberships by user_id and running in hybrid dev / default dev user,
-        # fallback to all orgs so developers are never locked out in dev
-        is_hybrid_dev = is_unauth_dev_mode()
-        if not org_ids and (is_hybrid_dev or user_id == DEFAULT_DEV_USER_ID):
-            all_orgs_res = await client.get("/rest/v1/organizations?order=created_at.desc&limit=5")
-            if all_orgs_res.status_code == 200 and isinstance(all_orgs_res.json(), list):
-                org_ids = [o["org_id"] for o in all_orgs_res.json()]
 
         if not org_ids:
             return []
@@ -452,3 +449,94 @@ async def create_workspace(
     except Exception as e:
         logger.error(f"Supabase REST create_workspace error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.delete("/{org_id}/data-principal/{principal_id}")
+async def erase_data_principal(
+    org_id: str,
+    principal_id: str,
+    user_id: str = Depends(verify_supabase_jwt),
+    conn: Optional[asyncpg.Connection] = Depends(get_db_conn),
+):
+    """
+    India DPDP Act / GDPR Article 17 Right-to-Erasure endpoint.
+    Purges telemetry_sessions, dcpg_nodes, dcpg_edges, and hitl_challenges
+    associated with `principal_id` across all workspaces owned by `org_id`.
+    Requires OWNER or ADMIN membership in `org_id`.
+    """
+    if not principal_id or not principal_id.strip():
+        raise HTTPException(status_code=400, detail="principal_id is required.")
+
+    if conn is None:
+        raise HTTPException(status_code=503, detail="Database connection unavailable for erasure.")
+
+    role = await conn.fetchval(
+        """
+        SELECT role FROM public.organization_members
+        WHERE org_id = $1::uuid AND user_id = $2::uuid
+        """,
+        org_id,
+        user_id,
+    )
+    if not role or str(role).upper() not in ("OWNER", "ADMIN"):
+        raise HTTPException(status_code=403, detail="Only organization OWNER or ADMIN can execute data-principal erasure.")
+
+    async with conn.transaction():
+        edges_del = await conn.execute(
+            """
+            DELETE FROM public.dcpg_edges e
+            USING public.telemetry_sessions s, public.workspaces w
+            WHERE e.session_id::text = s.session_id::text
+              AND s.workspace_id::text = w.workspace_id::text
+              AND w.org_id = $1::uuid
+              AND s.principal_id = $2
+            """,
+            org_id,
+            principal_id,
+        )
+        nodes_del = await conn.execute(
+            """
+            DELETE FROM public.dcpg_nodes n
+            USING public.telemetry_sessions s, public.workspaces w
+            WHERE n.session_id::text = s.session_id::text
+              AND s.workspace_id::text = w.workspace_id::text
+              AND w.org_id = $1::uuid
+              AND s.principal_id = $2
+            """,
+            org_id,
+            principal_id,
+        )
+        sessions_del = await conn.execute(
+            """
+            DELETE FROM public.telemetry_sessions s
+            USING public.workspaces w
+            WHERE s.workspace_id::text = w.workspace_id::text
+              AND w.org_id = $1::uuid
+              AND s.principal_id = $2
+            """,
+            org_id,
+            principal_id,
+        )
+        challenges_del = await conn.execute(
+            """
+            DELETE FROM public.hitl_challenges c
+            USING public.workspaces w
+            WHERE c.workspace_id::text = w.workspace_id::text
+              AND w.org_id = $1::uuid
+              AND c.principal_id = $2
+            """,
+            org_id,
+            principal_id,
+        )
+
+    return {
+        "status": "erased",
+        "org_id": org_id,
+        "principal_id": principal_id,
+        "details": {
+            "edges": edges_del,
+            "nodes": nodes_del,
+            "sessions": sessions_del,
+            "hitl_challenges": challenges_del,
+        },
+    }

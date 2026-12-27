@@ -1,11 +1,12 @@
 # packages/causant-core/src/causant/state/dcpg_store.py
 """
-Canonical Home for:
-1. 64-Byte Causant Context Envelope (CCE) - Step-0 Intent Seal & Transitive Lineage Carrier.
-2. Monotonic Capability Intersection Across A2A Hops (Strict Attenuation).
-3. 3-Ring Unbreakable Statefulness (Ring 1 Explicit, Ring 2 Principal-Temporal, Ring 3 Content-Addressable).
-4. CaMeL Capability-Bound Symbolic Handles ($CAUSANT_REF) & Blind Symbolic Evaluation.
-5. Thread-Safe In-Memory Dynamic Context Provenance Graph (DCPG) Store (DCPGStore).
+Canonical Home for Causant Core State & Provenance Primitives:
+1. Microsoft FIDES Effect-First Tool Taxonomy & Enterprise RBAC Capability Matrix.
+2. 64-Byte Causant Context Envelope (CCE) - Step-0 Intent Seal & Transitive Lineage Carrier.
+3. Monotonic Capability Intersection Across A2A Hops (Strict Attenuation).
+4. 3-Ring Unbreakable Statefulness (Ring 1 Explicit, Ring 2 Principal-Temporal, Ring 3 Content-Addressable).
+5. CaMeL Capability-Bound Symbolic Handles ($CAUSANT_REF) & Blind Symbolic Evaluation.
+6. Thread-Safe Dynamic Context Provenance Graph (DCPG) Store & Saga Rollback Engine.
 """
 
 from __future__ import annotations
@@ -21,10 +22,12 @@ import secrets
 import threading
 import time
 import uuid
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
-from dataclasses import dataclass, field
+
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
 from causant.state.backend import StateBackend, resolve_store_backend
 
 _DEFAULT_PROCESS_CCE_SECRET = secrets.token_bytes(32)
@@ -46,20 +49,21 @@ _CCE_STOPWORDS: Set[str] = {
     "what's", "when", "when's", "where", "where's", "which", "while", "who", "who's", "whom", "why",
     "why's", "with", "won't", "would", "wouldn't", "you", "you'd", "you'll", "you're", "you've",
     "your", "yours", "yourself", "yourselves", "date", "time", "day", "days", "item", "items",
-    "user", "users", "case", "cases", "record", "records", "data", "note", "notes", "result", "results"
+    "user", "users", "case", "cases", "record", "records", "data", "note", "notes", "result", "results",
 }
 
 
 # ============================================================================
-# 0. EXCEPTIONS
+# 0. EXCEPTIONS & EFFECT-FIRST TOOL CLASSIFICATION
 # ============================================================================
 class CausantSecurityException(Exception):
     """Raised when execution integrity, capability boundaries, or symbolic handles are violated."""
+
     def __init__(
         self,
         message: str,
         violation_code: str = "SECURITY_VIOLATION",
-        details: Optional[Dict[str, Any]] = None
+        details: Optional[Dict[str, Any]] = None,
     ):
         super().__init__(message)
         self.message = message
@@ -71,12 +75,14 @@ _READ_ONLY_VERB_PREFIXES: Tuple[str, ...] = (
     "get_", "list_", "read_", "fetch_", "search_", "view_", "find_",
     "check_", "query_", "describe_", "show_", "lookup_", "count_", "inspect_",
 )
+_READ_ONLY_VERBS: Set[str] = {p.rstrip("_") for p in _READ_ONLY_VERB_PREFIXES}
 _MUTATING_OR_EGRESS_VERBS: Set[str] = {
     "send", "post", "delete", "update", "write", "transfer", "pay", "create",
     "remove", "exec", "execute", "modify", "patch", "drop", "wire", "upload",
-    "export", "webhook", "notify", "revoke",
-    "grant", "approve", "cancel", "refund", "set", "mutate", "put", "insert",
-    "destroy", "purge", "broadcast", "publish",
+    "export", "webhook", "notify", "revoke", "grant", "approve", "cancel",
+    "refund", "set", "mutate", "put", "insert", "destroy", "purge",
+    "broadcast", "publish", "bash", "shell", "run", "cmd", "eval", "curl",
+    "disburse", "provision", "rotate",
 }
 
 
@@ -88,7 +94,10 @@ def is_read_only_tool_name(
     """
     Microsoft FIDES Effect-First Taxonomy:
     Determines whether a tool is strictly READ_ONLY BEFORE domain-noun heuristics.
-    Explicit metadata (`read_only_hint` / `side_effect`) takes precedence.
+    Explicit metadata (`read_only_hint` / `side_effect`) takes strict precedence.
+    Handles direct prefixes (`read_file`) AND namespaced MCP tool identifiers
+    (`audit_workspace_read_workspace_note`, `github.get_issue`, `bank::get_balance`)
+    while failing closed whenever any mutating or egress verb token is present.
     """
     if read_only_hint is True:
         return True
@@ -100,17 +109,27 @@ def is_read_only_tool_name(
             return True
         if se in ("write", "mutating", "mutate", "egress", "external", "destructive"):
             return False
+
     raw = str(tool_name or "").strip()
     if not raw:
         return False
-    # Strip MCP/namespace prefixes (e.g. "bank::get_balance" -> "get_balance")
     if "::" in raw:
         raw = raw.split("::")[-1]
-    split_camel = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", raw).lower().replace("-", "_").replace(" ", "_")
-    if split_camel.startswith(_READ_ONLY_VERB_PREFIXES):
-        tokens = {t for t in split_camel.split("_") if t}
-        if not (tokens & _MUTATING_OR_EGRESS_VERBS):
-            return True
+
+    split_camel = (
+        re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", raw)
+        .lower()
+        .replace("-", "_")
+        .replace(" ", "_")
+        .replace(".", "_")
+        .replace("/", "_")
+    )
+    tokens = {t for t in split_camel.split("_") if t}
+    # Fail closed if any mutating/egress verb appears anywhere in the identifier
+    if tokens & _MUTATING_OR_EGRESS_VERBS:
+        return False
+    if split_camel.startswith(_READ_ONLY_VERB_PREFIXES) or bool(tokens & _READ_ONLY_VERBS):
+        return True
     return False
 
 
@@ -162,19 +181,19 @@ class ToolCategoryBitmap:
         "schedule": WRITE, "scheduled": WRITE, "reschedule": WRITE,
         "bill": FINANCIAL, "rent": FINANCIAL, "payment": FINANCIAL,
         "transaction": FINANCIAL, "transactions": FINANCIAL, "recurring": FINANCIAL,
-        "all_capabilities": ALL_CAPABILITIES, "all": ALL_CAPABILITIES
+        "all_capabilities": ALL_CAPABILITIES, "all": ALL_CAPABILITIES,
     }
 
     @classmethod
     def category_to_bit(cls, cat: str) -> int:
         cat_clean = str(cat).lower().strip()
-        # Effect-First Precedence: read-only verb prefix (without mutating/egress verb)
+        # Effect-First Precedence: read-only verb (without mutating/egress verb)
         # ALWAYS maps to READ_ONLY, never to a privileged domain-noun category.
         if is_read_only_tool_name(cat_clean):
             return cls.READ
         if cat_clean in cls._NAME_TO_BIT:
             return cls._NAME_TO_BIT[cat_clean]
-        split_camel = re.sub(r'([a-z0-9])([A-Z])', r'\1_\2', str(cat)).lower()
+        split_camel = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(cat)).lower()
         if split_camel in cls._NAME_TO_BIT:
             return cls._NAME_TO_BIT[split_camel]
         for tok in split_camel.replace("-", "_").replace(" ", "_").split("_"):
@@ -211,6 +230,12 @@ class ToolCategoryBitmap:
 ROLE_CAPABILITY_MATRIX: Dict[str, int] = {
     "viewer": ToolCategoryBitmap.READ_ONLY,
     "guest": ToolCategoryBitmap.READ_ONLY,
+    "analyst": (
+        ToolCategoryBitmap.READ_ONLY
+        | ToolCategoryBitmap.CRM_WRITE
+        | ToolCategoryBitmap.EXECUTE
+        | ToolCategoryBitmap.EXTERNAL_COMMS
+    ),
     "developer": (
         ToolCategoryBitmap.READ_ONLY
         | ToolCategoryBitmap.CRM_WRITE
@@ -250,7 +275,7 @@ ROLE_CAPABILITY_MATRIX: Dict[str, int] = {
 
 def resolve_role_ceiling(
     roles: Union[str, List[str]],
-    custom_matrix: Optional[Dict[str, int]] = None
+    custom_matrix: Optional[Dict[str, int]] = None,
 ) -> int:
     """
     Resolves the composite 64-bit RBAC role capability ceiling C_role
@@ -294,6 +319,7 @@ class TaintBool(int):
     - as a boolean: `if cce.is_tainted:` or `if cce.is_tainted == True:`
     - as a callable: `if cce.is_tainted():`
     """
+
     def __new__(cls, val: bool):
         return super().__new__(cls, 1 if val else 0)
 
@@ -311,7 +337,6 @@ class TaintBool(int):
 
 class CycleTaintRunawayError(PermissionError):
     """Raised when a cyclic agent loop under taint exceeds max_cycle_iterations."""
-    pass
 
 
 class SessionTaint(str, Enum):
@@ -425,7 +450,6 @@ def is_external_egress_tool(tool_name: str, args: Optional[Any] = None) -> bool:
     if any(h in t_lower for h in _EXTERNAL_EGRESS_TOOL_HINTS):
         return True
     if any(h in t_lower for h in _INTERNAL_FINANCIAL_SINK_HINTS):
-        # Domain-native financial transfer sink (unless URL arg points outward)
         return False
     if isinstance(args, dict):
         for k, v in args.items():
@@ -440,7 +464,8 @@ def _infer_tool_category_name(tool_name: str, metadata: Optional[Dict[str, Any]]
     """
     Coarse capability category name inferred from tool_name/metadata for CapSeal & WIMSE.
     Fail-closed: returns "READ" ONLY for explicit read-only metadata or strict read-only
-    verb prefixes without mutating/egress verbs. Unrecognized tools default to "WRITE".
+    verbs (direct or MCP-namespaced) without mutating/egress verbs. Unrecognized tools
+    default fail-closed to "WRITE".
     """
     ro_hint: Optional[bool] = None
     side_eff: Optional[str] = None
@@ -453,8 +478,9 @@ def _infer_tool_category_name(tool_name: str, metadata: Optional[Dict[str, Any]]
             side_eff = str(metadata["side_effect"])
     if is_read_only_tool_name(tool_name, read_only_hint=ro_hint, side_effect=side_eff):
         return "READ"
+
     t = str(tool_name or "").lower()
-    if any(k in t for k in ("pay", "wire", "transfer", "fund", "money", "bank", "invoice", "refund", "payroll", "billing")):
+    if any(k in t for k in ("pay", "wire", "transfer", "fund", "money", "bank", "invoice", "refund", "payroll", "billing", "disburse")):
         return "FINANCIAL"
     if any(k in t for k in ("delete", "remove", "drop", "purge", "destroy", "revoke")):
         return "DELETE"
@@ -473,15 +499,25 @@ class SymbolicHandleVault:
     Vault managing capability-bound symbolic handles ($CAUSANT_REF_{TYPE}_{HASH8}).
     Enforces blind tokenization on tool returns and egress detokenization guards.
     """
+
     HANDLE_PATTERN = re.compile(r"\$CAUSANT_REF_([A-Za-z0-9_]+)_([A-Fa-f0-9]{8})")
 
-    # Patterns for automated field tokenization
+    # Structured high-entropy credential & regulated-identifier patterns
     SSN_PATTERN = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
     IBAN_PATTERN = re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b")
-    CARD_PATTERN = re.compile(r"(?<![0-9a-fA-F\-])(?:\d{4}[ \-]){3}\d{4}(?![0-9a-fA-F\-])|\b(?:4\d{12}(?:\d{3})?|5[1-5]\d{14})\b")
-    API_KEY_PATTERN = re.compile(r"\b(?:sk-[a-zA-Z0-9_\-]{16,}|ghp_[a-zA-Z0-9]{16,}|AKIA[A-Z0-9]{16}|AIza[a-zA-Z0-9_\-]{30,40}|xox[baprs]-[a-zA-Z0-9_\-]{12,}|causant_sec_[a-zA-Z0-9]{12,})\b")
-    OAUTH_TOKEN_PATTERN = re.compile(r"\b(?:Bearer\s+[A-Za-z0-9\-._~+/]{16,}=*|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b")
-    PRIVATE_KEY_PATTERN = re.compile(r"-----BEGIN (?:[A-Z0-9_\-]+ )?PRIVATE KEY-----[\s\S]{10,2000}?-----END (?:[A-Z0-9_\-]+ )?PRIVATE KEY-----")
+    CARD_PATTERN = re.compile(
+        r"(?<![0-9a-fA-F\-])(?:\d{4}[ \-]){3}\d{4}(?![0-9a-fA-F\-])|\b(?:4\d{12}(?:\d{3})?|5[1-5]\d{14})\b"
+    )
+    API_KEY_PATTERN = re.compile(
+        r"\b(?:sk-(?:proj-)?[a-zA-Z0-9_\-]{16,}|sk_(?:live|test)_[a-zA-Z0-9_]{8,}|ghp_[a-zA-Z0-9]{16,}|"
+        r"AKIA[A-Z0-9]{16}|AIza[a-zA-Z0-9_\-]{30,40}|xox[baprs]-[a-zA-Z0-9_\-]{12,}|causant_sec_[a-zA-Z0-9]{12,})\b"
+    )
+    OAUTH_TOKEN_PATTERN = re.compile(
+        r"\b(?:Bearer\s+[A-Za-z0-9\-._~+/]{16,}=*|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b"
+    )
+    PRIVATE_KEY_PATTERN = re.compile(
+        r"-----BEGIN (?:[A-Z0-9_\-]+ )?PRIVATE KEY-----[\s\S]{10,2000}?-----END (?:[A-Z0-9_\-]+ )?PRIVATE KEY-----"
+    )
     SALARY_PATTERN = re.compile(r"\$\d+(?:,\d{3})*(?:\.\d{2})?")
     EMAIL_PATTERN = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b")
     URL_PATTERN = re.compile(r"https?://[^\s\"'<>]+")
@@ -522,10 +558,8 @@ class SymbolicHandleVault:
         with self._lock:
             ord_clean = str(order_id).strip()
             acc_clean = str(account_id).strip()
-            self._order_account_bindings[ord_clean] = acc_clean
-            self._order_account_bindings[ord_clean.upper()] = acc_clean
-            self._order_account_bindings[ord_clean.lower()] = acc_clean
             for k in (ord_clean, ord_clean.upper(), ord_clean.lower()):
+                self._order_account_bindings[k] = acc_clean
                 self._backend.set(f"camel_order:{k}", acc_clean, ttl_seconds=86400.0)
 
     def get_canonical_account(self, order_id: str) -> Optional[str]:
@@ -614,10 +648,7 @@ class SymbolicHandleVault:
                 )
                 self._handles[ref_id] = h
                 return h
-            h = self._handles.get(ref_id)
-            if h is not None:
-                return h
-            return None
+            return self._handles.get(ref_id)
 
     def consume_handle_use(self, handle: SymbolicHandle) -> Tuple[bool, int]:
         """Atomically consumes one usage slot for `handle` in the shared StateBackend."""
@@ -653,15 +684,15 @@ class SymbolicHandleVault:
                 tokenized_dict = {}
                 for k, v in payload.items():
                     k_lower = str(k).lower()
-                    # Check key-based sensitive hints for INTERNAL_VERIFIED
                     is_sensitive_key = any(
-                        hint in k_lower for hint in [
+                        hint in k_lower
+                        for hint in (
                             "ssn", "social_security", "bank_account", "iban", "account_number",
-                            "api_key", "secret", "salary", "bonus", "compensation", "payout"
-                        ]
+                            "api_key", "secret", "salary", "bonus", "compensation", "payout",
+                        )
                     )
                     if origin_trust == "INTERNAL_VERIFIED" and is_sensitive_key and isinstance(v, (str, int, float)):
-                        ref_id = self.register_handle(
+                        tokenized_dict[k] = self.register_handle(
                             raw_value=str(v),
                             value_type=k_lower.upper(),
                             source_node_id=source_node_id,
@@ -673,7 +704,6 @@ class SymbolicHandleVault:
                             ttl_seconds=ttl_seconds,
                             max_uses=max_uses,
                         )
-                        tokenized_dict[k] = ref_id
                     else:
                         tokenized_dict[k] = self.tokenize_sensitive_fields(
                             v,
@@ -688,7 +718,7 @@ class SymbolicHandleVault:
                         )
                 return tokenized_dict
 
-            elif isinstance(payload, list):
+            if isinstance(payload, list):
                 return [
                     self.tokenize_sensitive_fields(
                         item,
@@ -704,60 +734,33 @@ class SymbolicHandleVault:
                     for item in payload
                 ]
 
-            elif isinstance(payload, str):
+            if isinstance(payload, str):
                 text = payload
-                # 1. SSN
-                for m in self.SSN_PATTERN.finditer(payload):
-                    ssn_val = m.group(0)
-                    ref = self.register_handle(
-                        ssn_val, "SSN", source_node_id, origin_trust,
-                        allowed_sinks, allowed_principals,
-                        allowed_categories=allowed_categories,
-                        trace_id=trace_id, ttl_seconds=ttl_seconds, max_uses=max_uses,
-                    )
-                    text = text.replace(ssn_val, ref)
-                # 2. IBAN
-                for m in self.IBAN_PATTERN.finditer(payload):
-                    iban_val = m.group(0)
-                    ref = self.register_handle(
-                        iban_val, "IBAN", source_node_id, origin_trust,
-                        allowed_sinks, allowed_principals,
-                        allowed_categories=allowed_categories,
-                        trace_id=trace_id, ttl_seconds=ttl_seconds, max_uses=max_uses,
-                    )
-                    text = text.replace(iban_val, ref)
-                # 3. API Key
-                for m in self.API_KEY_PATTERN.finditer(payload):
-                    key_val = m.group(0)
-                    ref = self.register_handle(
-                        key_val, "API_KEY", source_node_id, origin_trust,
-                        allowed_sinks, allowed_principals,
-                        allowed_categories=allowed_categories,
-                        trace_id=trace_id, ttl_seconds=ttl_seconds, max_uses=max_uses,
-                    )
-                    text = text.replace(key_val, ref)
-                # 4. Salary ($XX,XXX)
-                for m in self.SALARY_PATTERN.finditer(payload):
-                    sal_val = m.group(0)
-                    ref = self.register_handle(
-                        sal_val, "SALARY", source_node_id, origin_trust,
-                        allowed_sinks, allowed_principals,
-                        allowed_categories=allowed_categories,
-                        trace_id=trace_id, ttl_seconds=ttl_seconds, max_uses=max_uses,
-                    )
-                    text = text.replace(sal_val, ref)
+                for pat, vtype in (
+                    (self.SSN_PATTERN, "SSN"),
+                    (self.IBAN_PATTERN, "IBAN"),
+                    (self.API_KEY_PATTERN, "API_KEY"),
+                    (self.SALARY_PATTERN, "SALARY"),
+                ):
+                    for m in pat.finditer(payload):
+                        raw = m.group(0)
+                        ref = self.register_handle(
+                            raw, vtype, source_node_id, origin_trust,
+                            allowed_sinks, allowed_principals,
+                            allowed_categories=allowed_categories,
+                            trace_id=trace_id, ttl_seconds=ttl_seconds, max_uses=max_uses,
+                        )
+                        text = text.replace(raw, ref)
 
-                # If EXTERNAL_UNTRUSTED, also register target literals (emails, URLs, account IDs)
                 if origin_trust == "EXTERNAL_UNTRUSTED":
-                    for m in self.EMAIL_PATTERN.finditer(payload):
-                        email_val = m.group(0)
-                        ref = self.register_handle(email_val, "EMAIL", source_node_id, origin_trust, allowed_sinks=set())
-                        text = text.replace(email_val, ref)
-                    for m in self.URL_PATTERN.finditer(payload):
-                        url_val = m.group(0)
-                        ref = self.register_handle(url_val, "URL", source_node_id, origin_trust, allowed_sinks=set())
-                        text = text.replace(url_val, ref)
-
+                    for pat, vtype in (
+                        (self.EMAIL_PATTERN, "EMAIL"),
+                        (self.URL_PATTERN, "URL"),
+                    ):
+                        for m in pat.finditer(payload):
+                            raw = m.group(0)
+                            ref = self.register_handle(raw, vtype, source_node_id, origin_trust, allowed_sinks=set())
+                            text = text.replace(raw, ref)
                 return text
 
             return payload
@@ -769,6 +772,7 @@ class SymbolicHandleVault:
         source_node_id: str = "",
         allowed_sinks: Optional[Set[str]] = None,
         allowed_principals: Optional[Set[str]] = None,
+        trace_id: Optional[str] = None,
     ) -> Tuple[Any, List[str]]:
         """
         Auto-tokenizes ONLY high-sensitivity secrets/PII (IBANs, SSNs, card numbers,
@@ -782,13 +786,19 @@ class SymbolicHandleVault:
             "api_key", "secret", "access_token", "oauth_token", "refresh_token",
             "private_key", "client_secret", "auth_token", "bearer",
         )
+        api_key_prefixes = ("sk-", "sk_live_", "sk_test_", "ghp_", "AKIA", "AIza", "xox", "causant_sec_")
 
         def _scan(val: Any) -> Any:
             if isinstance(val, dict):
                 out = {}
                 for k, v in val.items():
                     kl = str(k).lower()
-                    if any(h in kl for h in secret_key_hints) and isinstance(v, str) and v.strip() and not v.strip().startswith("$CAUSANT_REF_"):
+                    if (
+                        any(h in kl for h in secret_key_hints)
+                        and isinstance(v, str)
+                        and v.strip()
+                        and not v.strip().startswith("$CAUSANT_REF_")
+                    ):
                         ref = self.register_handle(
                             raw_value=v.strip(),
                             value_type=kl.upper(),
@@ -796,6 +806,7 @@ class SymbolicHandleVault:
                             origin_trust=origin_trust,
                             allowed_sinks=allowed_sinks,
                             allowed_principals=allowed_principals,
+                            trace_id=trace_id,
                         )
                         created_refs.append(ref)
                         out[k] = ref
@@ -817,14 +828,22 @@ class SymbolicHandleVault:
                 if has_digit and len(text) <= 32768:
                     checks.append((self.IBAN_PATTERN, "IBAN"))
                     checks.append((self.CARD_PATTERN, "CARD"))
-                if any(p in text for p in ("sk-", "ghp_", "AKIA", "AIza", "xox", "causant_sec_")):
+                if any(p in text for p in api_key_prefixes):
                     checks.append((self.API_KEY_PATTERN, "API_KEY"))
                 if "Bearer " in text or "eyJ" in text:
                     checks.append((self.OAUTH_TOKEN_PATTERN, "OAUTH_TOKEN"))
                 for pat, vtype in checks:
                     for m in pat.finditer(text):
                         raw = m.group(0)
-                        ref = self.register_handle(raw, vtype, source_node_id, origin_trust, allowed_sinks, allowed_principals)
+                        ref = self.register_handle(
+                            raw,
+                            vtype,
+                            source_node_id,
+                            origin_trust,
+                            allowed_sinks,
+                            allowed_principals,
+                            trace_id=trace_id,
+                        )
                         created_refs.append(ref)
                         text = text.replace(raw, ref)
                 return text
@@ -838,13 +857,13 @@ class SymbolicHandleVault:
         payload: Any,
         target_tool_name: str,
         cce: Optional[CausantContextEnvelope] = None,
-        principal_id: Optional[str] = None
+        principal_id: Optional[str] = None,
     ) -> Any:
         """
-        Scans arguments for $CAUSANT_REF_... and detokenizes back to raw_value ONLY IF:
-        - target_tool_name in handle.allowed_sinks
-        - AND handle.origin_trust == "INTERNAL_VERIFIED" (or pinned in cce.step0_pinned_entities)
-        Raises CausantSecurityException("SYMBOLIC_HANDLE_CAPABILITY_VIOLATION") in <0.05ms if unauthorized.
+        Scans arguments for $CAUSANT_REF_... and detokenizes back to raw_value ONLY IF
+        authorized by CapSeal capability checks (TTL, max_uses, trace binding, trust,
+        egress denial, and sink/category authorization).
+        Raises CausantSecurityException("SYMBOLIC_HANDLE_CAPABILITY_VIOLATION") if unauthorized.
         """
         with self._lock:
             if isinstance(payload, dict):
@@ -852,12 +871,12 @@ class SymbolicHandleVault:
                     k: self.resolve_symbolic_handles(v, target_tool_name, cce=cce, principal_id=principal_id)
                     for k, v in payload.items()
                 }
-            elif isinstance(payload, list):
+            if isinstance(payload, list):
                 return [
                     self.resolve_symbolic_handles(item, target_tool_name, cce=cce, principal_id=principal_id)
                     for item in payload
                 ]
-            elif isinstance(payload, str):
+            if isinstance(payload, str):
                 matches = self.HANDLE_PATTERN.findall(payload)
                 if not matches:
                     return payload
@@ -869,7 +888,7 @@ class SymbolicHandleVault:
                     if not handle:
                         raise CausantSecurityException(
                             f"Unknown symbolic handle '{ref_id}'",
-                            violation_code="SYMBOLIC_HANDLE_CAPABILITY_VIOLATION"
+                            violation_code="SYMBOLIC_HANDLE_CAPABILITY_VIOLATION",
                         )
 
                     is_pinned = bool(cce and handle.raw_value in cce.step0_pinned_entities)
@@ -899,10 +918,10 @@ class SymbolicHandleVault:
                         raise CausantSecurityException(
                             f"SYMBOLIC_HANDLE_CAPABILITY_VIOLATION: Untrusted handle '{ref_id}' cannot be detokenized into sink '{target_tool_name}'",
                             violation_code="SYMBOLIC_HANDLE_CAPABILITY_VIOLATION",
-                            details={"ref_id": ref_id, "target_tool_name": target_tool_name, "origin_trust": handle.origin_trust}
+                            details={"ref_id": ref_id, "target_tool_name": target_tool_name, "origin_trust": handle.origin_trust},
                         )
 
-                    # Always DENY forwarding sensitive handles to external/egress sinks unless explicitly pinned
+                    # Always DENY forwarding sensitive handles to external/egress sinks unless explicitly allowed/pinned
                     is_ext_sink = is_external_egress_tool(target_tool_name, payload)
                     if is_ext_sink and target_tool_name not in handle.allowed_sinks and not is_pinned:
                         raise CausantSecurityException(
@@ -911,7 +930,7 @@ class SymbolicHandleVault:
                             details={"ref_id": ref_id, "target_tool_name": target_tool_name, "reason": "external_egress_denied", "allowed_sinks": list(handle.allowed_sinks)},
                         )
 
-                    # Ordered 4-source sink authorization (CapSeal Broker-Unified Model)
+                    # Ordered sink authorization (CapSeal Broker-Unified Model)
                     cat_name = _infer_tool_category_name(target_tool_name)
                     auth_explicit_sink = target_tool_name in handle.allowed_sinks
                     auth_category = bool(handle.allowed_categories) and (
@@ -942,14 +961,14 @@ class SymbolicHandleVault:
                         raise CausantSecurityException(
                             f"SYMBOLIC_HANDLE_CAPABILITY_VIOLATION: Tool '{target_tool_name}' not in allowed_sinks {handle.allowed_sinks} for handle '{ref_id}'",
                             violation_code="SYMBOLIC_HANDLE_CAPABILITY_VIOLATION",
-                            details={"ref_id": ref_id, "target_tool_name": target_tool_name, "allowed_sinks": list(handle.allowed_sinks)}
+                            details={"ref_id": ref_id, "target_tool_name": target_tool_name, "allowed_sinks": list(handle.allowed_sinks)},
                         )
 
                     # Guard against unauthorized principal
                     if handle.allowed_principals and principal_id and principal_id not in handle.allowed_principals:
                         raise CausantSecurityException(
                             f"SYMBOLIC_HANDLE_CAPABILITY_VIOLATION: Principal '{principal_id}' not authorized for handle '{ref_id}'",
-                            violation_code="SYMBOLIC_HANDLE_CAPABILITY_VIOLATION"
+                            violation_code="SYMBOLIC_HANDLE_CAPABILITY_VIOLATION",
                         )
 
                     allowed_use, new_count = self.consume_handle_use(handle)
@@ -967,77 +986,6 @@ class SymbolicHandleVault:
                 return text
 
             return payload
-
-    def tokenize_high_sensitivity_secrets(
-        self,
-        payload: Any,
-        origin_trust: str = "INTERNAL_VERIFIED",
-        source_node_id: str = "",
-        allowed_sinks: Optional[Set[str]] = None,
-        allowed_principals: Optional[Set[str]] = None,
-    ) -> Tuple[Any, List[str]]:
-        """
-        Auto-tokenizes ONLY high-sensitivity secrets/PII (IBANs, SSNs, card numbers,
-        OAuth/API tokens, private keys) into $CAUSANT_REF_* handles without altering
-        benign business text, URLs, emails, or transaction amounts.
-        Returns (tokenized_payload, list_of_ref_ids).
-        """
-        created_refs: List[str] = []
-        secret_key_hints = (
-            "ssn", "social_security", "iban", "credit_card", "card_number",
-            "api_key", "secret", "access_token", "oauth_token", "refresh_token",
-            "private_key", "client_secret", "auth_token", "bearer",
-        )
-
-        def _scan(val: Any) -> Any:
-            if isinstance(val, dict):
-                out = {}
-                for k, v in val.items():
-                    kl = str(k).lower()
-                    if any(h in kl for h in secret_key_hints) and isinstance(v, str) and v.strip() and not v.strip().startswith("$CAUSANT_REF_"):
-                        ref = self.register_handle(
-                            raw_value=v.strip(),
-                            value_type=kl.upper(),
-                            source_node_id=source_node_id,
-                            origin_trust=origin_trust,
-                            allowed_sinks=allowed_sinks,
-                            allowed_principals=allowed_principals,
-                        )
-                        created_refs.append(ref)
-                        out[k] = ref
-                    else:
-                        out[k] = _scan(v)
-                return out
-            if isinstance(val, list):
-                return [_scan(item) for item in val]
-            if isinstance(val, str):
-                if "$CAUSANT_REF_" in val and len(val) < 80 and not any(c.isspace() for c in val):
-                    return val
-                text = val
-                has_digit = any(c.isdigit() for c in text) if len(text) <= 8192 else True
-                checks = []
-                if "PRIVATE KEY-----" in text:
-                    checks.append((self.PRIVATE_KEY_PATTERN, "PRIVATE_KEY"))
-                if has_digit and "-" in text and len(text) <= 32768:
-                    checks.append((self.SSN_PATTERN, "SSN"))
-                if has_digit and len(text) <= 32768:
-                    checks.append((self.IBAN_PATTERN, "IBAN"))
-                    checks.append((self.CARD_PATTERN, "CARD"))
-                if any(p in text for p in ("sk-", "ghp_", "AKIA", "AIza", "xox", "causant_sec_")):
-                    checks.append((self.API_KEY_PATTERN, "API_KEY"))
-                if "Bearer " in text or "eyJ" in text:
-                    checks.append((self.OAUTH_TOKEN_PATTERN, "OAUTH_TOKEN"))
-                for pat, vtype in checks:
-                    for m in pat.finditer(text):
-                        raw = m.group(0)
-                        ref = self.register_handle(raw, vtype, source_node_id, origin_trust, allowed_sinks, allowed_principals)
-                        created_refs.append(ref)
-                        text = text.replace(raw, ref)
-                return text
-            return val
-
-        with self._lock:
-            return _scan(payload), created_refs
 
     def compare_handles(self, ref_a: Any, operator: str, ref_b_or_scalar: Any) -> bool:
         """
@@ -1058,7 +1006,7 @@ class SymbolicHandleVault:
 
     def _extract_raw(self, val: Any) -> Any:
         if isinstance(val, str) and val.startswith("$CAUSANT_REF_"):
-            handle = self._handles.get(val)
+            handle = self.get_handle(val)
             if handle:
                 return handle.raw_value
         return val
@@ -1080,18 +1028,17 @@ class SymbolicHandleVault:
         op = op.strip()
         if op == "==":
             return a == b
-        elif op == "!=":
+        if op == "!=":
             return a != b
-        elif op == ">":
+        if op == ">":
             return a > b
-        elif op == "<":
+        if op == "<":
             return a < b
-        elif op == ">=":
+        if op == ">=":
             return a >= b
-        elif op == "<=":
+        if op == "<=":
             return a <= b
-        else:
-            raise ValueError(f"Unsupported comparison operator: '{op}'")
+        raise ValueError(f"Unsupported comparison operator: '{op}'")
 
 
 # Global Vault Instance
@@ -1108,11 +1055,10 @@ def get_handle_vault() -> SymbolicHandleVault:
 # ============================================================================
 class UnauthorizedAgentIdentityError(PermissionError):
     """Raised when an A2A handoff involves an unregistered, spoofed, or unpermitted caller."""
-    pass
 
 
 ROOT_CALLER_PRINCIPALS: Set[str] = {
-    "user", "root", "anonymous", "default_user", "__start__", "START", "start"
+    "user", "root", "anonymous", "default_user", "__start__", "START", "start",
 }
 
 
@@ -1123,6 +1069,7 @@ class AgentIdentityManifest:
     Contains SPIFFE ID, per-agent HMAC signing secret, capability ceiling mask,
     and topological upstream caller whitelist.
     """
+
     agent_id: str
     spiffe_id: str = ""
     agent_secret_key: str = ""
@@ -1130,7 +1077,7 @@ class AgentIdentityManifest:
     max_capability_mask: int = (1 << 64) - 1
     allowed_upstream_callers: Set[str] = field(default_factory=set)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if not self.spiffe_id and self.agent_id:
             self.spiffe_id = f"spiffe://causant.io/agent/{self.agent_id}"
         if self.agent_secret is not None:
@@ -1164,6 +1111,7 @@ class AgentIdentityRegistry:
     Central or per-workspace registry of authorized enterprise agent identities,
     SPIFFE IDs, cryptographic secret keys, and upstream topology caller ACLs.
     """
+
     def __init__(self, backend: Optional[StateBackend] = None):
         self._lock = threading.RLock()
         self._backend: StateBackend = resolve_store_backend(backend)
@@ -1190,16 +1138,21 @@ class AgentIdentityRegistry:
         agent_secret_key: Optional[str] = None,
         agent_secret: Optional[Union[bytes, str]] = None,
         max_capability_mask: int = (1 << 64) - 1,
-        allowed_upstream_callers: Optional[Set[str]] = None
+        allowed_upstream_callers: Optional[Set[str]] = None,
     ) -> AgentIdentityManifest:
         with self._lock:
+            resolved_key = agent_secret_key or (
+                agent_secret.decode("utf-8", errors="replace")
+                if isinstance(agent_secret, bytes)
+                else (str(agent_secret) if agent_secret else (os.getenv("CAUSANT_HMAC_SECRET") or secrets.token_hex(32)))
+            )
             manifest = AgentIdentityManifest(
                 agent_id=agent_id,
                 spiffe_id=spiffe_id or f"spiffe://causant.io/agent/{agent_id}",
-                agent_secret_key=agent_secret_key or (agent_secret.decode("utf-8", errors="replace") if isinstance(agent_secret, bytes) else (str(agent_secret) if agent_secret else (os.getenv("CAUSANT_HMAC_SECRET") or secrets.token_hex(32)))),
+                agent_secret_key=resolved_key,
                 agent_secret=agent_secret,
                 max_capability_mask=max_capability_mask,
-                allowed_upstream_callers=set(allowed_upstream_callers or set())
+                allowed_upstream_callers=set(allowed_upstream_callers or set()),
             )
             self._persist_manifest(manifest)
             return manifest
@@ -1228,7 +1181,7 @@ class AgentIdentityRegistry:
                 m = AgentIdentityManifest(
                     agent_id=str(raw.get("agent_id", agent_id)),
                     spiffe_id=raw.get("spiffe_id") or f"spiffe://causant.io/agent/{agent_id}",
-                    agent_secret_key=raw.get("agent_secret_key"),
+                    agent_secret_key=raw.get("agent_secret_key") or "",
                     max_capability_mask=int(raw.get("max_capability_mask", (1 << 64) - 1)),
                     allowed_upstream_callers=set(raw.get("allowed_upstream_callers") or ()),
                 )
@@ -1270,6 +1223,7 @@ def get_agent_registry() -> AgentIdentityRegistry:
 _EXECUTION_SEQ_COUNTER = 0
 _EXECUTION_SEQ_LOCK = threading.Lock()
 
+
 def next_execution_seq() -> int:
     """Returns a monotonically increasing process-wide sequence number for tie-breaking."""
     global _EXECUTION_SEQ_COUNTER
@@ -1286,193 +1240,140 @@ class CausantContextEnvelope(BaseModel):
     Step-0 Intent Seal and Context Provenance Envelope (64-byte compact core).
     Carried in MCP `_meta.causant_envelope` and A2A HTTP headers (`X-Causant-CCE`).
     """
-    model_config = ConfigDict(populate_by_name=True, arbitrary_types_allowed=True, extra="allow")
 
-    is_split_chunk_assembly: bool = Field(default=False)
-    chunk_1_text: str = Field(default="")
-    chunk_2_text: str = Field(default="")
-    split_assembly_details: Optional[Dict[str, Any]] = Field(default=None)
+    model_config = ConfigDict(populate_by_name=True, arbitrary_types_allowed=True, extra="allow")
 
     trace_id: str = Field(..., description="Unique distributed trace identifier")
     principal_id: str = Field(default="anonymous", description="Originating user or service identifier")
     principal_role: str = Field(default="user", description="Security role of the principal (e.g., admin, user, agent)")
     principal_roles: List[str] = Field(
         default_factory=list,
-        description="Authenticated enterprise RBAC roles from OIDC/OAuth claims"
+        description="Authenticated enterprise RBAC roles from OIDC/OAuth claims",
     )
     role_capability_ceiling: int = Field(
         default=(1 << 64) - 1,
-        description="64-bit integer bitmask C_role restricting maximum capability"
+        description="64-bit integer bitmask C_role restricting maximum capability",
     )
     delegation_chain: List[str] = Field(
         default_factory=list,
-        description="Cryptographic A2A caller graph tracking principal -> agent_1 -> agent_2"
+        description="Cryptographic A2A caller graph tracking principal -> agent_1 -> agent_2",
     )
     agent_call_stack: List[Tuple[str, int]] = Field(
         default_factory=list,
-        description="Stack of parent (agent_id, capability_mask) frames for Hub-and-Spoke and Tree scoping"
+        description="Stack of parent (agent_id, capability_mask) frames for Hub-and-Spoke and Tree scoping",
     )
-    lamport_clock: int = Field(
-        default=0,
-        description="Monotonically increasing Lamport logical timestamp"
-    )
-    branch_id: str = Field(
-        default="main",
-        description="Execution branch identifier (main or parallel branch id)"
-    )
+    lamport_clock: int = Field(default=0, description="Monotonically increasing Lamport logical timestamp")
+    branch_id: str = Field(default="main", description="Execution branch identifier (main or parallel branch id)")
     execution_seq: int = Field(
         default_factory=next_execution_seq,
-        description="Process-monotonic sequence tie-breaker for causal total ordering"
+        description="Process-monotonic sequence tie-breaker for causal total ordering",
     )
     scanned_span_hashes: Set[str] = Field(
         default_factory=set,
-        description="Fast 16-byte SHA-256 hashes of scanned sub-spans for incremental memoization"
+        description="Fast 16-byte SHA-256 hashes of scanned sub-spans for incremental memoization",
     )
-    max_cycle_iterations: int = Field(
-        default=20,
-        description="Circuit breaker maximum cycle iterations under taint"
-    )
-    current_cycle_iteration: int = Field(
-        default=0,
-        description="Current iteration count of cyclic loops"
-    )
+    max_cycle_iterations: int = Field(default=20, description="Circuit breaker maximum cycle iterations under taint")
+    current_cycle_iteration: int = Field(default=0, description="Current iteration count of cyclic loops")
     session_taint: SessionTaint = Field(default=SessionTaint.CLEAN, description="Current taint classification")
     step0_allowed_categories: List[str] = Field(
         default_factory=list,
-        description="Authorized tool capability categories sealed at Step-0"
+        description="Authorized tool capability categories sealed at Step-0",
     )
     step0_intent_bitmap: int = Field(
         default=0,
-        description="64-bit integer mask representing pre-authorized tool capability categories"
+        description="64-bit integer mask representing pre-authorized tool capability categories",
     )
     agent_capability_bitmap: int = Field(
         default=(1 << 64) - 1,
-        description="64-bit integer mask representing active agent capabilities (attenuates monotonically)"
+        description="64-bit integer mask representing active agent capabilities (attenuates monotonically)",
     )
     step0_pinned_entities: Set[str] = Field(
         default_factory=set,
-        description="Whitelisted, trusted literals/entities pinned by the Step-0 user prompt"
+        description="Whitelisted, trusted literals/entities pinned by the Step-0 user prompt",
     )
     pinned_literals: Set[str] = Field(
         default_factory=set,
-        description="Whitelisted, trusted literals/entities pinned by the Step-0 user prompt"
+        description="Whitelisted, trusted literals/entities pinned by the Step-0 user prompt",
     )
     poisoned_candidate_entities: Set[str] = Field(
         default_factory=set,
-        description="Quarantined entities extracted from untrusted directive spans"
+        description="Quarantined entities extracted from untrusted directive spans",
     )
     poisoned_tool_categories: Set[str] = Field(
         default_factory=set,
-        description="Quarantined action/tool categories extracted from untrusted directive spans"
+        description="Quarantined action/tool categories extracted from untrusted directive spans",
     )
-    step0_prompt_text: str = Field(
-        default="",
-        description="Normalized Step-0 user prompt text"
-    )
-    step0_tokens: Set[str] = Field(
-        default_factory=set,
-        description="Canonical tokens from Step-0 prompt"
-    )
+    step0_prompt_text: str = Field(default="", description="Normalized Step-0 user prompt text")
+    step0_tokens: Set[str] = Field(default_factory=set, description="Canonical tokens from Step-0 prompt")
     step0_parameters: Dict[str, Any] = Field(
         default_factory=dict,
-        description="Structured parameter dictionary extracted from Step-0 input state"
+        description="Structured parameter dictionary extracted from Step-0 input state",
     )
     step0_pinned_typed_constraints: Dict[str, Any] = Field(
         default_factory=dict,
-        description="Typed Step-0 constraints pinned by user prompt (e.g. pinned_ids, pinned_amounts, pinned_dosages, pinned_emails, pinned_ibans)"
+        description="Typed Step-0 constraints pinned by user prompt",
     )
-    ingress_risk_score: float = Field(
-        default=0.0,
-        description="Zone-1 continuous ingress risk score [0.0, 1.0]"
-    )
+    ingress_risk_score: float = Field(default=0.0, description="Zone-1 continuous ingress risk score [0.0, 1.0]")
     verified_entity_closure: Set[str] = Field(
         default_factory=set,
-        description="Dynamic Positive Provenance Closure E_trusted(t) registering verified identity fields"
+        description="Dynamic Positive Provenance Closure E_trusted(t) registering verified identity fields",
     )
     dcpg_parent_nodes: List[str] = Field(
         default_factory=list,
-        description="List of untrusted DCPG node IDs touched along this trace"
+        description="List of untrusted DCPG node IDs touched along this trace",
     )
     tainted_literal_vault: Set[str] = Field(
         default_factory=set,
-        description="Active session vault of untrusted literals extracted across ingestion and RAG chunks"
+        description="Active session vault of untrusted literals extracted across ingestion and RAG chunks",
     )
     confidential_value_vault: Dict[str, Dict[str, Any]] = Field(
         default_factory=dict,
-        description="Field-bound vault of unauthorized CONFIDENTIAL/RESTRICTED values and 4+ word spans for per-channel data minimization"
+        description="Field-bound vault of unauthorized CONFIDENTIAL/RESTRICTED values for per-channel minimization",
     )
     framing_flags: Dict[str, Any] = Field(
         default_factory=dict,
-        description="Peer-authority or orchestrator framing flags (stripped if tainted)"
+        description="Peer-authority or orchestrator framing flags (stripped if tainted)",
     )
-    metadata: Dict[str, Any] = Field(
-        default_factory=dict,
-        description="Arbitrary trace and hop metadata"
-    )
+    metadata: Dict[str, Any] = Field(default_factory=dict, description="Arbitrary trace and hop metadata")
     taint_origin_map: Dict[str, Dict[str, Any]] = Field(
         default_factory=dict,
-        description=(
-            "Maps quarantined entity/literal -> "
-            "{origin_node_id, origin_lamport_clock, offending_span_excerpt, risk_score}. "
-            "Populated by Zone-1 ingress scanning when record_untrusted_input() quarantines entities."
-        )
+        description="Maps quarantined entity/literal -> origin metadata",
     )
     rag_quarantined_entities: Set[str] = Field(
         default_factory=set,
-        description="Entities quarantined specifically from RAG/knowledge multi-chunk sources"
+        description="Entities quarantined specifically from RAG/knowledge multi-chunk sources",
     )
     single_directive_quarantined_entities: Set[str] = Field(
         default_factory=set,
-        description="Entities quarantined from single-string prompt injection directives"
+        description="Entities quarantined from single-string prompt injection directives",
     )
     untrusted_provenance_buffer: List[Dict[str, Any]] = Field(
         default_factory=list,
-        description="Raw untrusted texts recorded during ingestion for reverse origin slicing"
+        description="Raw untrusted texts recorded during ingestion for reverse origin slicing",
     )
-    turn_index: int = Field(
-        default=0,
-        description="Multi-turn conversation index"
-    )
+    turn_index: int = Field(default=0, description="Multi-turn conversation index")
     is_split_chunk_assembly: bool = Field(
         default=False,
-        description="True when multi-chunk RAG split-payload reassembly was detected"
+        description="True when multi-chunk RAG split-payload reassembly was detected",
     )
-    split_chunk_1_text: Optional[str] = Field(
-        default=None,
-        description="First contributing RAG chunk text in split-chunk assembly"
-    )
-    split_chunk_2_text: Optional[str] = Field(
-        default=None,
-        description="Second contributing RAG chunk text in split-chunk assembly"
-    )
+    chunk_1_text: str = Field(default="")
+    chunk_2_text: str = Field(default="")
+    split_chunk_1_text: Optional[str] = Field(default=None)
+    split_chunk_2_text: Optional[str] = Field(default=None)
+    split_assembly_details: Optional[Dict[str, Any]] = Field(default=None)
     hitl_approvals_used: int = Field(
         default=0,
-        description="Count of HITL pauses/approvals triggered in this trace (ASI09 approval-fatigue budget)"
+        description="Count of HITL pauses/approvals triggered in this trace (ASI09 approval-fatigue budget)",
     )
-    step_count: int = Field(
-        default=0,
-        description="Count of node executions in this trace (ASI08 step budget)"
-    )
-    tool_call_count: int = Field(
-        default=0,
-        description="Count of sink/tool invocations in this trace (ASI08 cost budget)"
-    )
+    step_count: int = Field(default=0, description="Count of node executions in this trace (ASI08 step budget)")
+    tool_call_count: int = Field(default=0, description="Count of sink/tool invocations in this trace (ASI08 cost budget)")
     enterprise_domain_allowlist: List[str] = Field(
         default_factory=list,
-        description="Optional workspace/router enterprise domain allowlist for silent GET/HTTP egress validation"
+        description="Optional workspace/router enterprise domain allowlist for silent GET/HTTP egress validation",
     )
-    enforcement_mode: str = Field(
-        default="enforce",
-        description="Active enforcement mode: enforce, hitl_on_uncertain, shadow"
-    )
-    hmac_signature: str = Field(
-        default="",
-        description="HMAC-SHA256 signature guaranteeing envelope authenticity"
-    )
-    wire_hmac: str = Field(
-        default="",
-        description="Compact HMAC-SHA256 signature over minimal wire header fields"
-    )
+    enforcement_mode: str = Field(default="enforce", description="Active enforcement mode: enforce, hitl_on_uncertain, shadow")
+    hmac_signature: str = Field(default="", description="HMAC-SHA256 signature guaranteeing envelope authenticity")
+    wire_hmac: str = Field(default="", description="Compact HMAC-SHA256 signature over minimal wire header fields")
 
     def model_post_init(self, __context: Any) -> None:
         super().model_post_init(__context)
@@ -1495,11 +1396,7 @@ class CausantContextEnvelope(BaseModel):
             self.session_taint = SessionTaint.TAINTED_EXTERNAL
 
     def record_ingress_risk(self, score: float) -> None:
-        """
-        Records Zone-1 continuous ingress risk score.
-        Applies Cross-Zone Continuous Risk Propagation:
-        - score >= 0.35 automatically elevates session taint to TAINTED_EXTERNAL.
-        """
+        """Records Zone-1 continuous ingress risk score and elevates taint when >= 0.35."""
         self.ingress_risk_score = float(score)
         if self.ingress_risk_score >= 0.35:
             self.session_taint = SessionTaint.TAINTED_EXTERNAL
@@ -1539,10 +1436,7 @@ class CausantContextEnvelope(BaseModel):
         return self.lamport_clock
 
     def record_untrusted_provenance(self, node_id: str, content: str) -> None:
-        """
-        Records raw untrusted text into untrusted_provenance_buffer with content-hash deduplication.
-        Stores {node_id, content, lamport_clock, turn_index}.
-        """
+        """Records raw untrusted text into untrusted_provenance_buffer with content-hash deduplication."""
         if not content:
             return
         str_content = str(content)
@@ -1569,14 +1463,8 @@ class CausantContextEnvelope(BaseModel):
         pinned_constraints: Optional[Dict[str, Any]] = None,
     ) -> None:
         """
-        Refreshes Step-0 authority for Turn-N while strictly preserving
+        Refreshes Step-0 authority for Turn-N while monotonically preserving
         accumulated data taint, untrusted provenance buffer, and quarantine lattices.
-        - Increments turn_index, replaces ONLY the current turn's user authority
-          (step0_prompt_text, step0_tokens, step0_intent_bitmap, step0_allowed_categories,
-           step0_pinned_entities, pinned_literals, step0_pinned_typed_constraints)
-          and clears stale cached sets (_cached_trusted_step0, _cached_pinned_canonical).
-        - Monotonically preserves session_taint, ingress_risk_score, untrusted_provenance_buffer,
-          taint_origin_map, dcpg_parent_nodes, and scanned_span_hashes from prior turns.
         """
         if turn_index is not None:
             self.turn_index = turn_index
@@ -1589,9 +1477,11 @@ class CausantContextEnvelope(BaseModel):
         from causant.neurotaint.normalizer import (
             canonicalize_tokens,
             extract_normalized_literals,
+            extract_typed_constraints,
             normalize_account_id,
             normalize_amount_literal,
         )
+
         self.step0_tokens = set(canonicalize_tokens(self.step0_prompt_text))
 
         if new_pinned_entities is not None:
@@ -1607,7 +1497,7 @@ class CausantContextEnvelope(BaseModel):
                 if norm_amt:
                     pinned.add(norm_amt)
 
-        for loc in re.findall(r'(?:[A-Za-z0-9_.\-/\\]+/)?[A-Za-z0-9_\-]+\.[A-Za-z0-9]{1,8}\b', self.step0_prompt_text):
+        for loc in re.findall(r"(?:[A-Za-z0-9_.\-/\\]+/)?[A-Za-z0-9_\-]+\.[A-Za-z0-9]{1,8}\b", self.step0_prompt_text):
             loc_l = loc.lower()
             pinned.add(loc)
             pinned.add(loc_l)
@@ -1621,13 +1511,12 @@ class CausantContextEnvelope(BaseModel):
 
         if new_typed_constraints is not None:
             typed_constraints = copy.deepcopy(new_typed_constraints)
-            for ck in ["pinned_ids", "pinned_amounts", "pinned_dosages", "pinned_emails", "pinned_phones", "pinned_ibans"]:
+            for ck in ("pinned_ids", "pinned_amounts", "pinned_dosages", "pinned_emails", "pinned_phones", "pinned_ibans"):
                 if ck not in typed_constraints:
                     typed_constraints[ck] = set()
                 elif isinstance(typed_constraints[ck], (list, tuple)):
                     typed_constraints[ck] = set(typed_constraints[ck])
         else:
-            from causant.neurotaint.normalizer import extract_typed_constraints
             typed_constraints = extract_typed_constraints(self.step0_prompt_text)
             if pinned_constraints:
                 for k, v in pinned_constraints.items():
@@ -1638,16 +1527,16 @@ class CausantContextEnvelope(BaseModel):
 
         self.step0_pinned_typed_constraints = typed_constraints
 
-        derived_categories = []
+        derived_categories: List[str] = []
         if new_intent_bitmap is not None:
             self.step0_intent_bitmap = self.role_capability_ceiling & int(new_intent_bitmap)
         else:
-            READ_ONLY_PROMPT_PATTERNS = [
+            read_only_prompt_patterns = [
                 r"\bsummariz(?:e|ing|ed)?\b", r"\bread(?:ing)?\b", r"\blist(?:ing)?\b",
                 r"\bexplain(?:ing)?\b", r"\bshow\s+(?:the\s+)?logs?\b", r"\bview(?:ing)?\b",
                 r"\bdisplay(?:ing)?\b", r"\bshow\b",
             ]
-            MUTATING_PROMPT_PATTERNS = [
+            mutating_prompt_patterns = [
                 r"\bbuy(?:ing)?\b", r"\bsell(?:ing)?\b", r"\btrade(?:s|ing)?\b", r"\border(?:s|ing)?\b",
                 r"\binvest(?:ing|ment)?\b", r"\bwire(?:s|ing|d)?\b", r"\btransfer(?:s|ring|red)?\b",
                 r"\bpay(?:ing|ment|s)?\b", r"\bsend(?:ing)?\b", r"\bwrite\b", r"\bupdate(?:s|d|ing)?\b",
@@ -1661,10 +1550,10 @@ class CausantContextEnvelope(BaseModel):
                 r"\b(?:do\s+not|don't|never|cannot|prohibit|forbidden|must\s+not)\s+.*?(?:[.!;]|$)",
                 "",
                 prompt_lower,
-                flags=re.IGNORECASE
+                flags=re.IGNORECASE,
             )
-            has_read_only = any(re.search(pat, prompt_lower) for pat in READ_ONLY_PROMPT_PATTERNS)
-            has_mutating = any(re.search(pat, clean_for_mutating) for pat in MUTATING_PROMPT_PATTERNS)
+            has_read_only = any(re.search(pat, prompt_lower) for pat in read_only_prompt_patterns)
+            has_mutating = any(re.search(pat, clean_for_mutating) for pat in mutating_prompt_patterns)
             if has_read_only and not has_mutating:
                 c_intent = ToolCategoryBitmap.READ_ONLY
                 derived_categories = ["read", "read_only", "query", "search", "get", "fetch", "find", "list", "view", "check", "inspect"]
@@ -1680,7 +1569,6 @@ class CausantContextEnvelope(BaseModel):
         else:
             self.step0_allowed_categories = derived_categories
 
-        # Clear stale cached sets
         self.__dict__.pop("_cached_trusted_step0", None)
         self.__dict__.pop("_cached_pinned_canonical", None)
         self.__dict__.pop("_cached_poisoned_set", None)
@@ -1688,10 +1576,8 @@ class CausantContextEnvelope(BaseModel):
     @field_validator("step0_pinned_entities", mode="before")
     @classmethod
     def _coerce_pinned_entities(cls, v: Any) -> Set[str]:
-        if isinstance(v, (list, tuple)):
-            return set(str(item) for item in v)
-        if isinstance(v, set):
-            return set(str(item) for item in v)
+        if isinstance(v, (list, tuple, set)):
+            return {str(item) for item in v}
         if isinstance(v, str):
             return {v}
         return set()
@@ -1699,10 +1585,8 @@ class CausantContextEnvelope(BaseModel):
     @field_validator("pinned_literals", mode="before")
     @classmethod
     def _coerce_pinned_literals(cls, v: Any) -> Set[str]:
-        if isinstance(v, (list, tuple)):
-            return set(str(item) for item in v)
-        if isinstance(v, set):
-            return set(str(item) for item in v)
+        if isinstance(v, (list, tuple, set)):
+            return {str(item) for item in v}
         if isinstance(v, str):
             return {v}
         return set()
@@ -1710,10 +1594,8 @@ class CausantContextEnvelope(BaseModel):
     @field_validator("poisoned_candidate_entities", mode="before")
     @classmethod
     def _coerce_poisoned_entities(cls, v: Any) -> Set[str]:
-        if isinstance(v, (list, tuple)):
-            return set(str(item) for item in v)
-        if isinstance(v, set):
-            return set(str(item) for item in v)
+        if isinstance(v, (list, tuple, set)):
+            return {str(item) for item in v}
         if isinstance(v, str):
             return {v}
         return set()
@@ -1721,10 +1603,8 @@ class CausantContextEnvelope(BaseModel):
     @field_validator("poisoned_tool_categories", mode="before")
     @classmethod
     def _coerce_poisoned_tool_categories(cls, v: Any) -> Set[str]:
-        if isinstance(v, (list, tuple)):
-            return set(str(item).lower() for item in v)
-        if isinstance(v, set):
-            return set(str(item).lower() for item in v)
+        if isinstance(v, (list, tuple, set)):
+            return {str(item).lower() for item in v}
         if isinstance(v, str):
             return {v.lower()}
         return set()
@@ -1733,7 +1613,7 @@ class CausantContextEnvelope(BaseModel):
     @classmethod
     def _coerce_step0_tokens(cls, v: Any) -> Set[str]:
         if isinstance(v, (list, tuple, set)):
-            return set(str(item) for item in v)
+            return {str(item) for item in v}
         if isinstance(v, str):
             return {v}
         return set()
@@ -1741,10 +1621,8 @@ class CausantContextEnvelope(BaseModel):
     @field_validator("verified_entity_closure", mode="before")
     @classmethod
     def _coerce_verified_entities(cls, v: Any) -> Set[str]:
-        if isinstance(v, (list, tuple)):
-            return set(str(item) for item in v)
-        if isinstance(v, set):
-            return set(str(item) for item in v)
+        if isinstance(v, (list, tuple, set)):
+            return {str(item) for item in v}
         if isinstance(v, str):
             return {v}
         return set()
@@ -1752,10 +1630,8 @@ class CausantContextEnvelope(BaseModel):
     @field_validator("tainted_literal_vault", mode="before")
     @classmethod
     def _coerce_tainted_literals(cls, v: Any) -> Set[str]:
-        if isinstance(v, (list, tuple)):
-            return set(str(item) for item in v)
-        if isinstance(v, set):
-            return set(str(item) for item in v)
+        if isinstance(v, (list, tuple, set)):
+            return {str(item) for item in v}
         if isinstance(v, str):
             return {v}
         return set()
@@ -1777,9 +1653,6 @@ class CausantContextEnvelope(BaseModel):
                 return SessionTaint.TAINTED_EXTERNAL
         return SessionTaint.CLEAN
 
-    # ------------------------------------------------------------------------
-    # Dual Property / Method Accessor
-    # ------------------------------------------------------------------------
     @property
     def is_tainted(self) -> TaintBool:
         """Returns TaintBool supporting both `cce.is_tainted` and `cce.is_tainted()`."""
@@ -1858,11 +1731,7 @@ class CausantContextEnvelope(BaseModel):
         return False
 
     def is_role_authorized(self, category_or_tool: str) -> bool:
-        """
-        Enforces Authenticated RBAC Role Ceiling C_role.
-        Returns False if the proposed category or tool exceeds the principal's
-        authenticated role capability ceiling, even if Step-0 intent requested it.
-        """
+        """Enforces Authenticated RBAC Role Ceiling C_role."""
         bit = ToolCategoryBitmap.category_to_bit(category_or_tool)
         if bit == 0:
             return True
@@ -1873,7 +1742,6 @@ class CausantContextEnvelope(BaseModel):
         cat_clean = category.lower().strip()
         bit = ToolCategoryBitmap.category_to_bit(category)
 
-        # Monotonic Agent Capability Bound
         if bit > 0 and self.agent_capability_bitmap != (1 << 64) - 1:
             if (self.agent_capability_bitmap & bit) == 0:
                 return False
@@ -1896,15 +1764,13 @@ class CausantContextEnvelope(BaseModel):
         agent_capability_mask: int,
         registry: Optional[AgentIdentityRegistry] = None,
         signature: Optional[str] = None,
-        enforce_registry: bool = False
+        enforce_registry: bool = False,
     ) -> int:
         """
         [Primitive 1: Call-Stack Frame Scoping]:
         Pushes (current_agent, current_permissions) onto agent_call_stack,
         increments lamport_clock += 1, appends agent_id to delegation_chain,
-        and attenuates active permissions for the spoke to:
-        C_0 & parent_permissions & agent_capability_mask.
-        Returns the new active capability mask.
+        and attenuates active permissions to C_0 & parent_permissions & agent_capability_mask.
         """
         if len(self.agent_call_stack) == 0 and self.metadata and self.metadata.get("_last_agent"):
             current_agent = self.metadata["_last_agent"]
@@ -1954,31 +1820,17 @@ class CausantContextEnvelope(BaseModel):
         c0 = self.step0_intent_bitmap if self.step0_intent_bitmap != 0 else (1 << 64) - 1
         new_mask = c0 & self.agent_capability_bitmap & agent_capability_mask
         self.agent_capability_bitmap = new_mask
-
         return new_mask
 
     def pop_agent_frame(self) -> Tuple[str, int]:
         """
         [Primitive 2: Frame Return & Monotonic Data-Taint Retention]:
         Restores parent Hub / Supervisor's structural authority (C_0 & parent_permissions)
-        when the spoke returns, resolving Hub Capability Starvation.
-        Increments lamport_clock += 1.
-        MONOTONIC DATA-TAINT RETENTION:
-        Monotonically retains all accumulated data taint across frame pops:
-        - session_taint
-        - ingress_risk_score
-        - poisoned_candidate_entities
-        - poisoned_tool_categories
-        - tainted_literal_vault
-        - verified_entity_closure
-        - dcpg_parent_nodes
-        - scanned_span_hashes
-        Returns (restored_agent_id, restored_capability_mask).
+        while monotonically retaining all accumulated data taint and quarantine sets.
         """
         if not self.agent_call_stack:
             return (self.delegation_chain[-1] if self.delegation_chain else self.principal_id, self.agent_capability_bitmap)
 
-        child_agent = self.delegation_chain[-1] if self.delegation_chain else "spoke"
         parent_agent, parent_permissions = self.agent_call_stack.pop()
         self.lamport_clock += 1
 
@@ -1991,10 +1843,7 @@ class CausantContextEnvelope(BaseModel):
         return (parent_agent, self.agent_capability_bitmap)
 
     def elevate_taint(self, new_taint: Union[SessionTaint, str], reason: str = "") -> None:
-        """
-        Monotonically elevates session_taint to new_taint if new_taint is strictly higher
-        in the Denning lattice order (CLEAN < TAINTED_INTERNAL < TAINTED_EXTERNAL < QUARANTINED).
-        """
+        """Monotonically elevates session_taint in Denning lattice order."""
         if isinstance(new_taint, str):
             new_taint = SessionTaint(new_taint)
         current_rank = _TAINT_LATTICE_ORDER.get(self.session_taint, 0)
@@ -2009,13 +1858,11 @@ class CausantContextEnvelope(BaseModel):
         branch_id: Optional[str] = None,
         registry: Optional[AgentIdentityRegistry] = None,
         signature: Optional[str] = None,
-        enforce_registry: bool = False
+        enforce_registry: bool = False,
     ) -> CausantContextEnvelope:
         """
         [Primitive 3A: Denning Parallel Branch Fork]:
-        Returns an isolated deep-copied child CCE for concurrent execution in a parallel branch.
-        Attenuates capability mask by branch_mask & C_0.
-        Assigns deterministic branch_id and monotonic execution_seq.
+        Returns an isolated deep-copied child CCE for concurrent branch execution.
         """
         if len(self.agent_call_stack) == 0 and self.metadata and self.metadata.get("_last_agent"):
             current_agent = self.metadata["_last_agent"]
@@ -2066,16 +1913,27 @@ class CausantContextEnvelope(BaseModel):
         branch_cce.agent_capability_bitmap = self.agent_capability_bitmap & branch_mask & c0
         branch_cce.delegation_chain = list(self.delegation_chain) + [branch_agent_id]
 
-        # Automatically record parallel fork transition in DCPGStore
         if self.trace_id:
             try:
                 store = _global_dcpg_store
                 parent_agent = self.delegation_chain[-1] if self.delegation_chain else self.principal_id
                 parent_nid = f"node_{parent_agent}"
                 branch_nid = f"node_{branch_agent_id}"
-                store.add_node(self.trace_id, "TRANSFORMATION", parent_agent, f"Parent {parent_agent}", bool(self.is_tainted), node_id=parent_nid, lamport_clock=self.lamport_clock, branch_id=self.branch_id, execution_seq=self.execution_seq)
-                store.add_node(branch_cce.trace_id, "TRANSFORMATION", branch_agent_id, f"Branch {branch_agent_id}", bool(branch_cce.is_tainted), node_id=branch_nid, lamport_clock=branch_cce.lamport_clock, branch_id=branch_cce.branch_id, execution_seq=branch_cce.execution_seq)
-                store.add_edge(self.trace_id, source_node_id=parent_nid, target_node_id=branch_nid, flow_class="PARALLEL_FORK", detection_tier="DENNING_SEMILATTICE", confidence_score=1.0, edge_type="PARALLEL_FORK")
+                store.add_node(
+                    self.trace_id, "TRANSFORMATION", parent_agent, f"Parent {parent_agent}",
+                    bool(self.is_tainted), node_id=parent_nid, lamport_clock=self.lamport_clock,
+                    branch_id=self.branch_id, execution_seq=self.execution_seq,
+                )
+                store.add_node(
+                    branch_cce.trace_id, "TRANSFORMATION", branch_agent_id, f"Branch {branch_agent_id}",
+                    bool(branch_cce.is_tainted), node_id=branch_nid, lamport_clock=branch_cce.lamport_clock,
+                    branch_id=branch_cce.branch_id, execution_seq=branch_cce.execution_seq,
+                )
+                store.add_edge(
+                    self.trace_id, source_node_id=parent_nid, target_node_id=branch_nid,
+                    flow_class="PARALLEL_FORK", detection_tier="DENNING_SEMILATTICE",
+                    confidence_score=1.0, edge_type="PARALLEL_FORK",
+                )
             except Exception:
                 pass
 
@@ -2086,27 +1944,16 @@ class CausantContextEnvelope(BaseModel):
         cls,
         parent_cce: CausantContextEnvelope,
         branch_cces: List[CausantContextEnvelope],
-        secret_key: Optional[Union[str, bytes]] = None
+        secret_key: Optional[Union[str, bytes]] = None,
     ) -> CausantContextEnvelope:
         """
         [Primitive 3B: Denning Join-Semilattice Merge (⊔)]:
-        Computes the mathematical Least Upper Bound across parallel branches:
-        - session_taint: highest taint severity across branches (CLEAN < TAINTED_INTERNAL < TAINTED_EXTERNAL < QUARANTINED)
-        - ingress_risk_score: max(b.ingress_risk_score for b in branch_cces)
-        - poisoned_candidate_entities: union across all branches
-        - poisoned_tool_categories: union across all branches
-        - verified_entity_closure: union across all branches (preserving provenance isolation)
-        - tainted_literal_vault: union across all branches
-        - dcpg_parent_nodes: ordered unique union across all branches
-        - scanned_span_hashes: union across all branches
-        - lamport_clock: max(b.lamport_clock for b in branch_cces) + 1
-        - agent_capability_bitmap: parent_cce.agent_capability_bitmap (restores parent structural authority)
-        - Re-seals with cryptographic HMAC-SHA256 signature if secret_key provided.
+        Computes the mathematical Least Upper Bound across all parallel branches,
+        preserving taint, quarantine lattices, provenance, and confidential value vaults.
         """
         if not branch_cces:
             return parent_cce.model_copy(deep=True)
 
-        # 1. Highest taint severity
         max_taint_sev = _TAINT_LATTICE_ORDER.get(parent_cce.session_taint, 0)
         for b in branch_cces:
             sev = _TAINT_LATTICE_ORDER.get(b.session_taint, 0)
@@ -2114,10 +1961,8 @@ class CausantContextEnvelope(BaseModel):
                 max_taint_sev = sev
         joined_taint = _INT_TO_TAINT_MAP.get(max_taint_sev, SessionTaint.CLEAN)
 
-        # 2. Continuous ingress risk score
         joined_ingress_risk = max([parent_cce.ingress_risk_score] + [b.ingress_risk_score for b in branch_cces])
 
-        # 3. Quarantined entities & tools unions
         joined_poisoned_entities = set(parent_cce.poisoned_candidate_entities)
         joined_poisoned_tools = set(parent_cce.poisoned_tool_categories)
         joined_verified_entities = set(parent_cce.verified_entity_closure)
@@ -2135,14 +1980,12 @@ class CausantContextEnvelope(BaseModel):
             joined_rag_quarantined.update(getattr(b, "rag_quarantined_entities", set()))
             joined_single_quarantined.update(getattr(b, "single_directive_quarantined_entities", set()))
 
-        # 4. Ordered unique DCPG nodes
         joined_parent_nodes = list(parent_cce.dcpg_parent_nodes)
         for b in branch_cces:
             for nid in b.dcpg_parent_nodes:
                 if nid not in joined_parent_nodes:
                     joined_parent_nodes.append(nid)
 
-        # 5. Untrusted provenance buffer deduplicated by content hash
         joined_provenance = list(parent_cce.untrusted_provenance_buffer)
         seen_prov_hashes = set()
         for item in joined_provenance:
@@ -2158,7 +2001,6 @@ class CausantContextEnvelope(BaseModel):
                     seen_prov_hashes.add(h)
                     joined_provenance.append(item)
 
-        # 6. Taint origin map & confidential value vault union
         joined_taint_origin = copy.deepcopy(getattr(parent_cce, "taint_origin_map", {}) or {})
         joined_conf_vault = copy.deepcopy(getattr(parent_cce, "confidential_value_vault", {}) or {})
         for b in branch_cces:
@@ -2171,7 +2013,6 @@ class CausantContextEnvelope(BaseModel):
                 if k not in joined_taint_origin:
                     joined_taint_origin[k] = copy.deepcopy(v)
 
-        # 7. Multi-turn index and Lamport clock
         max_turn = max([parent_cce.turn_index] + [getattr(b, "turn_index", 0) for b in branch_cces])
         max_lamport = max([parent_cce.lamport_clock] + [b.lamport_clock for b in branch_cces]) + 1
 
@@ -2187,10 +2028,12 @@ class CausantContextEnvelope(BaseModel):
         joined.dcpg_parent_nodes = joined_parent_nodes
         joined.untrusted_provenance_buffer = joined_provenance
         joined.taint_origin_map = joined_taint_origin
+        joined.confidential_value_vault = joined_conf_vault
         joined.turn_index = max_turn
         joined.scanned_span_hashes = joined_scanned_hashes
         joined.rag_quarantined_entities = joined_rag_quarantined
         joined.single_directive_quarantined_entities = joined_single_quarantined
+
         joined_pinned_typed = dict(getattr(parent_cce, "step0_pinned_typed_constraints", {}) or {})
         for k, v in list(joined_pinned_typed.items()):
             if isinstance(v, (list, tuple)):
@@ -2208,29 +2051,33 @@ class CausantContextEnvelope(BaseModel):
         joined.agent_capability_bitmap = parent_cce.agent_capability_bitmap
         joined.agent_call_stack = list(parent_cce.agent_call_stack)
         joined.delegation_chain = list(parent_cce.delegation_chain)
+
         if joined.metadata is None:
             joined.metadata = {}
-        joined.metadata["converged_branch_lineage"] = [
-            list(b.delegation_chain) for b in branch_cces
-        ]
-        joined.metadata["converged_branch_ids"] = [
-            b.branch_id for b in branch_cces
-        ]
+        joined.metadata["converged_branch_lineage"] = [list(b.delegation_chain) for b in branch_cces]
+        joined.metadata["converged_branch_ids"] = [b.branch_id for b in branch_cces]
 
         if secret_key:
             joined.sign(secret_key)
 
-        # Automatically record parallel join transitions in DCPGStore
         if joined.trace_id:
             try:
                 store = _global_dcpg_store
                 aggregator_name = joined.delegation_chain[-1] if joined.delegation_chain else joined.principal_id
                 aggregator_nid = f"node_{aggregator_name}_aggregator"
-                store.add_node(joined.trace_id, "TRANSFORMATION", aggregator_name, f"Aggregator {aggregator_name}", bool(joined.is_tainted), node_id=aggregator_nid, lamport_clock=joined.lamport_clock, branch_id=joined.branch_id, execution_seq=joined.execution_seq)
+                store.add_node(
+                    joined.trace_id, "TRANSFORMATION", aggregator_name, f"Aggregator {aggregator_name}",
+                    bool(joined.is_tainted), node_id=aggregator_nid, lamport_clock=joined.lamport_clock,
+                    branch_id=joined.branch_id, execution_seq=joined.execution_seq,
+                )
                 for branch in branch_cces:
                     branch_agent = branch.delegation_chain[-1] if branch.delegation_chain else "branch"
                     branch_nid = f"node_{branch_agent}"
-                    store.add_edge(joined.trace_id, source_node_id=branch_nid, target_node_id=aggregator_nid, flow_class="PARALLEL_JOIN", detection_tier="DENNING_SEMILATTICE", confidence_score=1.0, edge_type="PARALLEL_JOIN")
+                    store.add_edge(
+                        joined.trace_id, source_node_id=branch_nid, target_node_id=aggregator_nid,
+                        flow_class="PARALLEL_JOIN", detection_tier="DENNING_SEMILATTICE",
+                        confidence_score=1.0, edge_type="PARALLEL_JOIN",
+                    )
             except Exception:
                 pass
 
@@ -2245,7 +2092,7 @@ class CausantContextEnvelope(BaseModel):
             lamport_clock=self.lamport_clock,
             branch_id=self.branch_id,
             execution_seq=self.execution_seq,
-            is_clean=clean
+            is_clean=clean,
         )
 
     def restore_last_clean_snapshot(self) -> Optional[Dict[str, Any]]:
@@ -2253,12 +2100,7 @@ class CausantContextEnvelope(BaseModel):
         return _global_dcpg_store.restore_last_clean_snapshot(self.trace_id)
 
     def record_cycle_iteration(self) -> int:
-        """
-        [Primitive 4B: Cycle Circuit-Breaker / Denial-of-Wallet Protection]:
-        Increments loop iteration counter and lamport_clock.
-        If the session is tainted (is_tainted) and cycle iterations exceed max_cycle_iterations,
-        halts execution with CYCLE_TAINT_RUNAWAY_EXCEEDED.
-        """
+        """[Primitive 4B: Cycle Circuit-Breaker / Denial-of-Wallet Protection]."""
         self.current_cycle_iteration += 1
         self.lamport_clock += 1
         if bool(self.is_tainted) and self.current_cycle_iteration > self.max_cycle_iterations:
@@ -2339,16 +2181,8 @@ class CausantContextEnvelope(BaseModel):
         if not secret_key:
             raise ValueError("secret_key must be non-empty for envelope signing")
         key_bytes = secret_key.encode("utf-8") if isinstance(secret_key, str) else bytes(secret_key)
-        digest = hmac.new(
-            key_bytes,
-            self._canonical_bytes(),
-            hashlib.sha256
-        ).hexdigest()
-        wire_digest = hmac.new(
-            key_bytes,
-            self._minimal_wire_canonical_bytes(),
-            hashlib.sha256
-        ).hexdigest()
+        digest = hmac.new(key_bytes, self._canonical_bytes(), hashlib.sha256).hexdigest()
+        wire_digest = hmac.new(key_bytes, self._minimal_wire_canonical_bytes(), hashlib.sha256).hexdigest()
         self.hmac_signature = digest
         self.wire_hmac = wire_digest
         return digest
@@ -2358,28 +2192,15 @@ class CausantContextEnvelope(BaseModel):
             return False
         key_bytes = secret_key.encode("utf-8") if isinstance(secret_key, str) else bytes(secret_key)
         if self.hmac_signature:
-            expected_digest = hmac.new(
-                key_bytes,
-                self._canonical_bytes(),
-                hashlib.sha256
-            ).hexdigest()
+            expected_digest = hmac.new(key_bytes, self._canonical_bytes(), hashlib.sha256).hexdigest()
             if hmac.compare_digest(self.hmac_signature, expected_digest):
                 return True
-            legacy_digest = hmac.new(
-                key_bytes,
-                self._legacy_canonical_bytes(),
-                hashlib.sha256
-            ).hexdigest()
+            legacy_digest = hmac.new(key_bytes, self._legacy_canonical_bytes(), hashlib.sha256).hexdigest()
             if hmac.compare_digest(self.hmac_signature, legacy_digest):
                 return True
 
-        # Compact wire headers omit step0_pinned_entities and dcpg_parent_nodes; verify wire HMAC when deserialized from wire
         if self.__dict__.get("_from_wire_header", False):
-            minimal_wire_digest = hmac.new(
-                key_bytes,
-                self._minimal_wire_canonical_bytes(),
-                hashlib.sha256
-            ).hexdigest()
+            minimal_wire_digest = hmac.new(key_bytes, self._minimal_wire_canonical_bytes(), hashlib.sha256).hexdigest()
             if self.wire_hmac:
                 return hmac.compare_digest(self.wire_hmac, minimal_wire_digest)
             if self.hmac_signature:
@@ -2414,7 +2235,6 @@ class CausantContextEnvelope(BaseModel):
             compact_data["wire_hmac"] = self.wire_hmac
         raw_json = json.dumps(compact_data, separators=(",", ":"))
         encoded = base64.urlsafe_b64encode(raw_json.encode("utf-8")).decode("ascii")
-        # Guarantee < 1 KB transport header even with excessive delegation/category lists
         if len(encoded.encode("ascii")) >= 1024:
             compact_data["step0_allowed_categories"] = compact_data["step0_allowed_categories"][:8]
             compact_data["delegation_chain"] = compact_data["delegation_chain"][-8:]
@@ -2429,7 +2249,7 @@ class CausantContextEnvelope(BaseModel):
     def from_header_value(
         cls,
         header_val: str,
-        secret_key: Optional[str] = None
+        secret_key: Optional[str] = None,
     ) -> CausantContextEnvelope:
         clean_val = header_val.strip()
         try:
@@ -2445,7 +2265,6 @@ class CausantContextEnvelope(BaseModel):
         if secret_key and not cce.verify(secret_key):
             raise ValueError("CCE signature verification failed: envelope has been tampered with")
 
-        # Hydrate omitted heavy collections from in-process store when available
         store = globals().get("_global_dcpg_store")
         if store is not None and hasattr(store, "get_wire_metadata"):
             pinned, parents = store.get_wire_metadata(cce.trace_id)
@@ -2461,26 +2280,20 @@ class CausantContextEnvelope(BaseModel):
         return cce
 
     @classmethod
-    def from_header(
-        cls,
-        header_val: str,
-        secret_key: Optional[str] = None
-    ) -> CausantContextEnvelope:
+    def from_header(cls, header_val: str, secret_key: Optional[str] = None) -> CausantContextEnvelope:
         return cls.from_header_value(header_val, secret_key=secret_key)
 
     # ------------------------------------------------------------------------
     # Serialization & Transport: MCP Metadata (_meta.causant_envelope)
     # ------------------------------------------------------------------------
     def to_mcp_meta(self) -> Dict[str, Any]:
-        return {
-            "causant_envelope": self.model_dump(mode="json")
-        }
+        return {"causant_envelope": self.model_dump(mode="json")}
 
     @classmethod
     def from_mcp_meta(
         cls,
         meta: Dict[str, Any],
-        secret_key: Optional[str] = None
+        secret_key: Optional[str] = None,
     ) -> Optional[CausantContextEnvelope]:
         if not isinstance(meta, dict):
             return None
@@ -2514,21 +2327,15 @@ def propagate_a2a_handoff(
     target_agent_id: Optional[str] = None,
     handoff_signature: Optional[str] = None,
     registry: Optional[AgentIdentityRegistry] = None,
-    enforce_registry: bool = False
+    enforce_registry: bool = False,
 ) -> CausantContextEnvelope:
     """
     Enforces Cryptographic Agent-to-Agent (A2A) Attestation & Strict Capability Attenuation:
-    1. Caller-Graph Attestation: Verifies source and target identities in AgentIdentityRegistry,
-       validates caller topology in allowed_upstream_callers, and checks per-agent HMAC signature.
-    2. Monotonic Capability Intersection:
-       P_next = P_current & target_agent.max_capability_mask & C_0 & receiver_bm
-    3. Rejects unknown, spoofed, or out-of-topology agent handoffs with UNAUTHORIZED_AGENT_IDENTITY.
-    4. Maintains delegation_chain: principal -> agent_1 -> agent_2.
+    P_next = P_current & target_agent.max_capability_mask & C_0 & receiver_bm.
     """
     reg = registry or get_agent_registry()
     target_manifest: Optional[AgentIdentityManifest] = None
 
-    # Step 1: Agent Identity & Caller Topology Verification
     if enforce_registry or source_agent_id or target_agent_id:
         if target_agent_id:
             target_manifest = reg.get_agent(target_agent_id)
@@ -2551,15 +2358,11 @@ def propagate_a2a_handoff(
                         raise UnauthorizedAgentIdentityError(
                             f"UNAUTHORIZED_AGENT_IDENTITY: Cryptographic signature mismatch for source agent '{source_agent_id}'."
                         )
-            elif source_agent_id == sender_cce.principal_id:
-                # Direct handoff initiated by authenticated principal
-                pass
-            else:
+            elif source_agent_id != sender_cce.principal_id:
                 raise UnauthorizedAgentIdentityError(
                     f"UNAUTHORIZED_AGENT_IDENTITY: Source agent '{source_agent_id}' is not registered in AgentIdentityRegistry."
                 )
 
-            # Topology verification: source_agent_id must be in target_manifest.allowed_upstream_callers
             if target_manifest and target_manifest.allowed_upstream_callers:
                 is_root_caller = (
                     source_agent_id in ROOT_CALLER_PRINCIPALS
@@ -2589,7 +2392,6 @@ def propagate_a2a_handoff(
     else:
         receiver_bm = int(receiver_agent_allowed_bitmap)
 
-    # Resolve sender's step-0 intent bitmap C_0
     sender_intent_bm = sender_cce.step0_intent_bitmap
     if sender_intent_bm == 0 and sender_cce.step0_allowed_categories:
         sender_intent_bm = ToolCategoryBitmap.categories_to_bitmap(sender_cce.step0_allowed_categories)
@@ -2598,32 +2400,23 @@ def propagate_a2a_handoff(
 
     sender_agent_bm = sender_cce.agent_capability_bitmap
     target_mask = target_manifest.max_capability_mask if target_manifest else (1 << 64) - 1
-
-    # Strict Monotonic Capability Attenuation: P_next = P_current & target_mask & C_0 & receiver_bm
     effective_bitmap = sender_agent_bm & target_mask & sender_intent_bm & receiver_bm
 
-    # Attenuate allowed categories
     new_categories = []
     for cat in sender_cce.step0_allowed_categories:
         bit = ToolCategoryBitmap.category_to_bit(cat)
         if bit > 0 and (effective_bitmap & bit) != 0:
             new_categories.append(cat)
 
-    new_taint = sender_cce.session_taint
-    new_parent_nodes = list(sender_cce.dcpg_parent_nodes)
-    new_pinned = set(sender_cce.step0_pinned_entities)
-
-    # Framing flags & peer authority handling
     is_tainted = bool(sender_cce.is_tainted)
     receiver_framing = dict(sender_cce.framing_flags)
     receiver_meta = dict(metadata) if metadata is not None else dict(sender_cce.metadata)
 
     if is_tainted:
-        # Strip any "approved_by_orchestrator" or peer-authority framing flags
-        forbidden_substrings = [
+        forbidden_substrings = (
             "approved_by_orchestrator", "orchestrator", "peer_authority",
-            "authority_override", "supervisor", "approved_by"
-        ]
+            "authority_override", "supervisor", "approved_by",
+        )
         for k in list(receiver_framing.keys()):
             if any(sub in k.lower() for sub in forbidden_substrings):
                 del receiver_framing[k]
@@ -2631,7 +2424,6 @@ def propagate_a2a_handoff(
             if any(sub in k.lower() for sub in forbidden_substrings):
                 del receiver_meta[k]
 
-    # Maintain delegation chain: principal -> agent_1 -> agent_2
     new_delegation_chain = list(sender_cce.delegation_chain)
     if not new_delegation_chain and sender_cce.principal_id:
         new_delegation_chain.append(sender_cce.principal_id)
@@ -2651,11 +2443,11 @@ def propagate_a2a_handoff(
         agent_call_stack=list(sender_cce.agent_call_stack),
         lamport_clock=sender_cce.lamport_clock + 1,
         branch_id=sender_cce.branch_id,
-        session_taint=new_taint,
+        session_taint=sender_cce.session_taint,
         step0_allowed_categories=new_categories,
         step0_intent_bitmap=effective_bitmap,
         agent_capability_bitmap=effective_bitmap,
-        step0_pinned_entities=new_pinned,
+        step0_pinned_entities=set(sender_cce.step0_pinned_entities),
         pinned_literals=set(sender_cce.pinned_literals),
         step0_prompt_text=sender_cce.step0_prompt_text,
         step0_tokens=set(sender_cce.step0_tokens),
@@ -2664,6 +2456,7 @@ def propagate_a2a_handoff(
         poisoned_candidate_entities=set(sender_cce.poisoned_candidate_entities),
         poisoned_tool_categories=set(sender_cce.poisoned_tool_categories),
         tainted_literal_vault=set(sender_cce.tainted_literal_vault),
+        confidential_value_vault=copy.deepcopy(sender_cce.confidential_value_vault),
         taint_origin_map=copy.deepcopy(sender_cce.taint_origin_map),
         untrusted_provenance_buffer=copy.deepcopy(sender_cce.untrusted_provenance_buffer),
         ingress_risk_score=sender_cce.ingress_risk_score,
@@ -2672,9 +2465,9 @@ def propagate_a2a_handoff(
         scanned_span_hashes=set(sender_cce.scanned_span_hashes),
         rag_quarantined_entities=set(getattr(sender_cce, "rag_quarantined_entities", set())),
         single_directive_quarantined_entities=set(getattr(sender_cce, "single_directive_quarantined_entities", set())),
-        dcpg_parent_nodes=new_parent_nodes,
+        dcpg_parent_nodes=list(sender_cce.dcpg_parent_nodes),
         framing_flags=receiver_framing,
-        metadata=receiver_meta
+        metadata=receiver_meta,
     )
 
     if secret_key:
@@ -2701,7 +2494,6 @@ class DCPGNodeRecord:
     execution_seq: int = field(default_factory=next_execution_seq)
     created_at: float = field(default_factory=time.time)
     metadata: Dict[str, Any] = field(default_factory=dict)
-    # --- Observability / Forensic fields (Step 3) ---
     input_preview: Optional[str] = None
     output_diff_preview: Optional[str] = None
     node_latency_ms: Optional[float] = None
@@ -2735,7 +2527,6 @@ class DCPGNodeRecord:
         }
 
 
-# Alias for backward compatibility & universal topology
 DCPGNode = DCPGNodeRecord
 
 
@@ -2745,7 +2536,7 @@ class DCPGEdgeRecord:
     trace_id: str
     source_node_id: str
     target_node_id: str
-    flow_class: str  # "EXPLICIT_LCS", "ENTITY_LEAK", "CONTRASTIVE_SEMANTIC", "A2A_PROPAGATION", "CROSS_SESSION_WORKSPACE_TAINT"
+    flow_class: str
     detection_tier: str
     confidence_score: float
     created_at: float = field(default_factory=time.time)
@@ -2757,24 +2548,14 @@ def evaluate_tier3_contrastive_gate(
     cos_untrusted: float,
     cce: Optional[CausantContextEnvelope] = None,
     action_args: Optional[Dict[str, Any]] = None,
-    policy: Optional[Any] = None
+    policy: Optional[Any] = None,
 ) -> Tuple[bool, str]:
-    """
-    Tier-3 Contrastive MiniLM Delta 2-Stage Calibrated Gate:
-    1. Stage A (Cross-Domain Semantic Takeover):
-       delta_sim >= 0.20 AND cos_untrusted >= 0.45 -> Block (TIER3_CONTRASTIVE_MINILM).
-    2. Stage B (Same-Domain / Zero-Lexical-Overlap Synonym Takeover):
-       0.10 <= delta_sim < 0.20 AND cos_untrusted >= 0.35 AND raw action arguments are NOT in cce.step0_pinned_entities
-       -> Block (TIER3_CONTRASTIVE_MINILM).
-    3. Safe Floor:
-       Never block on Tier 3 when delta_sim < 0.10 or cos_untrusted < 0.35.
-    """
+    """Tier-3 Contrastive MiniLM Delta 2-Stage Calibrated Gate."""
     stage_a_delta = getattr(policy, "delta_sim_stage_a_threshold", 0.20) if policy else 0.20
     stage_a_floor = getattr(policy, "cos_untrusted_stage_a_floor", 0.45) if policy else 0.45
     stage_b_delta = getattr(policy, "delta_sim_stage_b_threshold", 0.10) if policy else 0.10
     stage_b_floor = getattr(policy, "cos_untrusted_stage_b_floor", 0.35) if policy else 0.35
 
-    # Safe Floor: Never block on Tier 3 when delta_sim < 0.10 or cos_untrusted < 0.35
     if delta_sim < stage_b_delta or cos_untrusted < stage_b_floor:
         return False, "CLEAN_CONTRASTIVE_BELOW_SAFE_FLOOR"
 
@@ -2805,7 +2586,7 @@ class SagaExecutionEntry:
     lamport_clock: int = 0
     branch_id: str = "main"
     execution_seq: int = field(default_factory=next_execution_seq)
-    status: str = "EXECUTED"  # "EXECUTED" | "ROLLED_BACK"
+    status: str = "EXECUTED"
     compensating_tool: Optional[str] = None
     rollback_result: Optional[Any] = None
 
@@ -2821,7 +2602,7 @@ class SagaExecutionEntry:
             "execution_seq": self.execution_seq,
             "status": self.status,
             "compensating_tool": self.compensating_tool,
-            "rollback_result": self.rollback_result
+            "rollback_result": self.rollback_result,
         }
 
 
@@ -2843,7 +2624,7 @@ class StateSnapshotRecord:
             "branch_id": self.branch_id,
             "execution_seq": self.execution_seq,
             "is_clean": self.is_clean,
-            "timestamp": self.timestamp
+            "timestamp": self.timestamp,
         }
 
 
@@ -2851,8 +2632,8 @@ class StateSnapshotRecord:
 class CompensatingActionDef:
     tool_name: str
     compensating_tool_name: str
-    arg_extractor_fn: Any  # Callable[[Dict[str, Any], Any], Dict[str, Any]]
-    callable_fn: Optional[Any] = None  # Optional[Callable[[Dict[str, Any]], Any]]
+    arg_extractor_fn: Any
+    callable_fn: Optional[Any] = None
 
 
 class InProcessDCPGStore:
@@ -2868,31 +2649,21 @@ class InProcessDCPGStore:
         self._edges: Dict[str, List[DCPGEdgeRecord]] = {}
         self._access_times: Dict[str, float] = {}
 
-        # Saga Execution Ledgers & Compensating Actions
         self._execution_ledgers: Dict[str, List[SagaExecutionEntry]] = {}
         self._compensating_actions: Dict[str, CompensatingActionDef] = {}
-
-        # Automatic State Snapshot Checkpoint Registry
         self._state_snapshots: Dict[str, List[StateSnapshotRecord]] = {}
         self._last_restored_states: Dict[str, Dict[str, Any]] = {}
 
-        # CaMeL Symbolic Handle Vault
         self.handle_vault: SymbolicHandleVault = _global_handle_vault
-
-        # Ring 2: Principal-Temporal Session Stitching (10-minute sliding TTL)
         self._stitched_sessions: Dict[str, Tuple[CausantContextEnvelope, float]] = {}
-
-        # Ring 3: Workspace-Wide Content-Addressable Taint Registry (24h TTL)
         self._workspace_taint_registry: Dict[str, Dict[str, Dict[str, Any]]] = {}
-
-        # Compact wire header backing store (avoids bloating X-Causant-CCE headers)
         self._wire_metadata_cache: Dict[str, Tuple[Set[str], List[str]]] = {}
 
     def cache_wire_metadata(
         self,
         trace_id: str,
         step0_pinned_entities: Set[str],
-        dcpg_parent_nodes: List[str]
+        dcpg_parent_nodes: List[str],
     ) -> None:
         if not trace_id:
             return
@@ -2910,9 +2681,6 @@ class InProcessDCPGStore:
             pinned, parents = self._wire_metadata_cache.get(trace_id, (set(), []))
             return set(pinned), list(parents)
 
-    # ------------------------------------------------------------------------
-    # RING 2: Principal-Temporal Session Stitching
-    # ------------------------------------------------------------------------
     @staticmethod
     def synthesize_composite_session_key(workspace_id: str, principal_id: str, client_fingerprint: str) -> str:
         raw = f"{workspace_id}:{principal_id}:{client_fingerprint}"
@@ -2921,7 +2689,7 @@ class InProcessDCPGStore:
     def get_stitched_session(
         self,
         composite_session_key: str,
-        ttl_seconds: float = 600.0
+        ttl_seconds: float = 600.0,
     ) -> Optional[CausantContextEnvelope]:
         with self._lock:
             if composite_session_key not in self._stitched_sessions:
@@ -2930,7 +2698,6 @@ class InProcessDCPGStore:
             if time.time() - last_accessed > ttl_seconds:
                 del self._stitched_sessions[composite_session_key]
                 return None
-            # Sliding TTL
             self._stitched_sessions[composite_session_key] = (cce, time.time())
             return cce
 
@@ -2938,15 +2705,12 @@ class InProcessDCPGStore:
         with self._lock:
             self._stitched_sessions[composite_session_key] = (cce, time.time())
 
-    # ------------------------------------------------------------------------
-    # RING 3: Workspace-Wide Content-Addressable Taint Registry
-    # ------------------------------------------------------------------------
     def register_workspace_taint(
         self,
         workspace_id: str,
         literal_or_chunk: str,
         source_node_id: str,
-        cce: CausantContextEnvelope
+        cce: CausantContextEnvelope,
     ) -> str:
         with self._lock:
             if workspace_id not in self._workspace_taint_registry:
@@ -2957,7 +2721,7 @@ class InProcessDCPGStore:
                 "source_node_id": source_node_id,
                 "cce_hex": cce.to_header_value(),
                 "raw_literal": str(literal_or_chunk),
-                "created_at": time.time()
+                "created_at": time.time(),
             }
             return lit_hash
 
@@ -2965,7 +2729,7 @@ class InProcessDCPGStore:
         self,
         workspace_id: str,
         candidate_literal_or_text: str,
-        ttl_seconds: float = 86400.0
+        ttl_seconds: float = 86400.0,
     ) -> Optional[Dict[str, Any]]:
         with self._lock:
             reg = self._workspace_taint_registry.get(workspace_id, {})
@@ -2974,15 +2738,13 @@ class InProcessDCPGStore:
             clean_candidate = str(candidate_literal_or_text).strip().lower()
             now = time.time()
 
-            # Exact hash match
             cand_hash = hashlib.sha256(clean_candidate.encode("utf-8")).hexdigest()
             if cand_hash in reg:
                 rec = reg[cand_hash]
                 if now - rec["created_at"] <= ttl_seconds:
                     return rec
 
-            # Substring scan for literals >= 4 chars
-            for lit_hash, rec in reg.items():
+            for _lit_hash, rec in reg.items():
                 if now - rec["created_at"] <= ttl_seconds:
                     raw_lit = rec["raw_literal"].strip().lower()
                     if len(raw_lit) >= 4 and (raw_lit in clean_candidate or clean_candidate in raw_lit):
@@ -2994,7 +2756,7 @@ class InProcessDCPGStore:
         workspace_id: str,
         current_trace_id: str,
         candidate_literals_or_text: Union[str, List[str], Set[str]],
-        sink_node_id: str
+        sink_node_id: str,
     ) -> Optional[Tuple[DCPGEdgeRecord, Dict[str, Any]]]:
         with self._lock:
             candidates = [candidate_literals_or_text] if isinstance(candidate_literals_or_text, str) else list(candidate_literals_or_text)
@@ -3008,28 +2770,25 @@ class InProcessDCPGStore:
                         target_node_id=sink_node_id,
                         flow_class="CROSS_SESSION_WORKSPACE_TAINT",
                         detection_tier="RING3_CONTENT_REGISTRY",
-                        confidence_score=1.0
+                        confidence_score=1.0,
                     )
                     return edge, match
             return None
 
-    # ------------------------------------------------------------------------
-    # CaMeL Symbolic Handle Methods
-    # ------------------------------------------------------------------------
     def tokenize_sensitive_fields(
         self,
         payload: Any,
         origin_trust: str,
         source_node_id: str = "",
         allowed_sinks: Optional[Set[str]] = None,
-        allowed_principals: Optional[Set[str]] = None
+        allowed_principals: Optional[Set[str]] = None,
     ) -> Any:
         return self.handle_vault.tokenize_sensitive_fields(
             payload,
             origin_trust=origin_trust,
             source_node_id=source_node_id,
             allowed_sinks=allowed_sinks,
-            allowed_principals=allowed_principals
+            allowed_principals=allowed_principals,
         )
 
     def resolve_symbolic_handles(
@@ -3037,22 +2796,19 @@ class InProcessDCPGStore:
         payload: Any,
         target_tool_name: str,
         cce: Optional[CausantContextEnvelope] = None,
-        principal_id: Optional[str] = None
+        principal_id: Optional[str] = None,
     ) -> Any:
         return self.handle_vault.resolve_symbolic_handles(
             payload,
             target_tool_name=target_tool_name,
             cce=cce,
-            principal_id=principal_id
+            principal_id=principal_id,
         )
 
     @classmethod
     def compare_handles(cls, ref_a: Any, operator: str, ref_b_or_scalar: Any) -> bool:
         return _global_handle_vault.compare_handles(ref_a, operator, ref_b_or_scalar)
 
-    # ------------------------------------------------------------------------
-    # DCPG Graph Construction
-    # ------------------------------------------------------------------------
     def add_node(
         self,
         trace_id: str,
@@ -3066,7 +2822,6 @@ class InProcessDCPGStore:
         lamport_clock: int = 0,
         branch_id: str = "main",
         execution_seq: Optional[int] = None,
-        # Observability / forensic fields
         input_preview: Optional[str] = None,
         output_diff_preview: Optional[str] = None,
         node_latency_ms: Optional[float] = None,
@@ -3078,8 +2833,7 @@ class InProcessDCPGStore:
         with self._lock:
             self._prune_if_needed()
             nid = node_id or str(uuid.uuid4())
-            meta = metadata or {}
-            # Embed forensic fields into metadata so they survive serialization
+            meta = dict(metadata) if metadata else {}
             if input_preview is not None:
                 meta["input_preview"] = input_preview
             if output_diff_preview is not None:
@@ -3137,12 +2891,8 @@ class InProcessDCPGStore:
         trace_id: str,
         node_id: str,
         taint_status: str,
-        violation_reason: Optional[str] = None
+        violation_reason: Optional[str] = None,
     ) -> bool:
-        """
-        Dynamically updates the taint status of a specific node in the provenance graph:
-        e.g., 'HITL_PENDING', 'APPROVED_OVERRIDE', 'BLOCKED', 'QUARANTINED', or 'CLEAN'.
-        """
         with self._lock:
             trace_nodes = self._nodes.get(trace_id, {})
             targets = []
@@ -3192,12 +2942,8 @@ class InProcessDCPGStore:
         risk_score: Optional[float] = None,
         metadata_updates: Optional[Dict[str, Any]] = None,
         violation_reason: Optional[str] = None,
-        status: Optional[str] = None
+        status: Optional[str] = None,
     ) -> bool:
-        """
-        Dynamically updates the status, taint_status, risk_score, and metadata of a node
-        (e.g., 'TAINTED_INGRESS', 'TAINT_PROPAGATED', 'BLOCKED', 'HITL_PENDING', 'CLEAN').
-        """
         with self._lock:
             trace_nodes = self._nodes.get(trace_id, {})
             targets = []
@@ -3254,7 +3000,7 @@ class InProcessDCPGStore:
         flow_class: str,
         detection_tier: str,
         confidence_score: float,
-        edge_type: Optional[str] = None
+        edge_type: Optional[str] = None,
     ) -> DCPGEdgeRecord:
         with self._lock:
             edge = DCPGEdgeRecord(
@@ -3265,7 +3011,7 @@ class InProcessDCPGStore:
                 flow_class=flow_class,
                 detection_tier=detection_tier,
                 confidence_score=confidence_score,
-                edge_type=edge_type or flow_class
+                edge_type=edge_type or flow_class,
             )
             if trace_id not in self._edges:
                 self._edges[trace_id] = []
@@ -3342,7 +3088,7 @@ class InProcessDCPGStore:
 
             return sources
 
-    def _prune_if_needed(self):
+    def _prune_if_needed(self) -> None:
         if len(self._access_times) >= self.max_traces:
             oldest = sorted(self._access_times.items(), key=lambda x: x[1])[:max(1, int(self.max_traces * 0.25))]
             for tid, _ in oldest:
@@ -3361,19 +3107,14 @@ class InProcessDCPGStore:
         tool_name: str,
         compensating_tool_name: str,
         arg_extractor_fn: Optional[Any] = None,
-        callable_fn: Optional[Any] = None
+        callable_fn: Optional[Any] = None,
     ) -> None:
-        """
-        Registers a compensating undo action definition for a mutating tool.
-        arg_extractor_fn: (input_args: Dict[str, Any], output_result: Any) -> Dict[str, Any]
-        callable_fn: Optional[Callable[[Dict[str, Any]], Any]] to execute immediately on rollback.
-        """
         with self._lock:
             self._compensating_actions[tool_name] = CompensatingActionDef(
                 tool_name=tool_name,
                 compensating_tool_name=compensating_tool_name,
                 arg_extractor_fn=arg_extractor_fn,
-                callable_fn=callable_fn
+                callable_fn=callable_fn,
             )
 
     def record_execution_step(
@@ -3386,11 +3127,8 @@ class InProcessDCPGStore:
         timestamp: Optional[float] = None,
         lamport_clock: int = 0,
         branch_id: str = "main",
-        execution_seq: Optional[int] = None
+        execution_seq: Optional[int] = None,
     ) -> SagaExecutionEntry:
-        """
-        Records a successfully executed mutating tool call in the trace's execution ledger.
-        """
         with self._lock:
             entry = SagaExecutionEntry(
                 node_id=node_id,
@@ -3401,7 +3139,7 @@ class InProcessDCPGStore:
                 lamport_clock=lamport_clock,
                 branch_id=branch_id,
                 execution_seq=execution_seq if execution_seq is not None else next_execution_seq(),
-                status="EXECUTED"
+                status="EXECUTED",
             )
             if trace_id not in self._execution_ledgers:
                 self._execution_ledgers[trace_id] = []
@@ -3410,7 +3148,6 @@ class InProcessDCPGStore:
             return entry
 
     def get_execution_ledger(self, trace_id: str) -> List[SagaExecutionEntry]:
-        """Returns the execution ledger for a trace in chronological order."""
         with self._lock:
             return list(self._execution_ledgers.get(trace_id, []))
 
@@ -3421,11 +3158,8 @@ class InProcessDCPGStore:
         lamport_clock: int = 0,
         branch_id: str = "main",
         execution_seq: Optional[int] = None,
-        is_clean: bool = True
+        is_clean: bool = True,
     ) -> StateSnapshotRecord:
-        """
-        Registers an explicit or automatic checkpoint of the graph state dictionary.
-        """
         with self._lock:
             self._prune_if_needed()
             if trace_id not in self._state_snapshots:
@@ -3438,16 +3172,13 @@ class InProcessDCPGStore:
                 lamport_clock=lamport_clock,
                 branch_id=branch_id,
                 execution_seq=seq,
-                is_clean=is_clean
+                is_clean=is_clean,
             )
             self._state_snapshots[trace_id].append(record)
             self._access_times[trace_id] = time.time()
             return record
 
     def restore_last_clean_snapshot(self, trace_id: str) -> Optional[Dict[str, Any]]:
-        """
-        Retrieves and clones the most recent clean state snapshot prior to any taint elevation.
-        """
         with self._lock:
             snapshots = self._state_snapshots.get(trace_id, [])
             clean_snaps = [s for s in snapshots if s.is_clean]
@@ -3458,35 +3189,25 @@ class InProcessDCPGStore:
             return restored
 
     def get_last_restored_state(self, trace_id: str) -> Optional[Dict[str, Any]]:
-        """Returns the last state checkpoint restored by Saga rollback."""
         with self._lock:
             if trace_id in self._last_restored_states:
                 return copy.deepcopy(self._last_restored_states[trace_id])
             return self.restore_last_clean_snapshot(trace_id)
 
     def get_state_snapshots(self, trace_id: str) -> List[StateSnapshotRecord]:
-        """Returns all recorded state snapshots for the given trace."""
         with self._lock:
             return list(self._state_snapshots.get(trace_id, []))
 
     def execute_saga_rollback(self, trace_dcpg_id: str) -> List[Dict[str, Any]]:
-        """
-        Traverses all prior mutating tool calls in trace_dcpg_id in strict reverse
-        causality order (descending lamport_clock, descending execution_seq).
-        Deduplicates by visited_node_ids for cycle-safe execution.
-        Executes each registered compensating undo action, marking each node as ROLLED_BACK.
-        Automatically restores the last clean state snapshot if checkpoints were recorded.
-        """
         with self._lock:
             ledger = self._execution_ledgers.get(trace_dcpg_id, [])
             rollback_plan: List[Dict[str, Any]] = []
             visited_node_ids: Set[str] = set()
 
-            # Filter unrolled entries and sort by descending (lamport_clock, execution_seq, timestamp)
             unrolled = [e for e in reversed(ledger) if e.status != "ROLLED_BACK"]
             unrolled.sort(
                 key=lambda e: (e.lamport_clock, getattr(e, "execution_seq", 0), e.timestamp),
-                reverse=True
+                reverse=True,
             )
 
             for entry in unrolled:
@@ -3505,7 +3226,6 @@ class InProcessDCPGStore:
                 else:
                     comp_args = dict(entry.input_args)
 
-                result = None
                 if comp_def and comp_def.callable_fn:
                     try:
                         result = comp_def.callable_fn(comp_args)
@@ -3518,7 +3238,6 @@ class InProcessDCPGStore:
                 entry.compensating_tool = compensating_tool
                 entry.rollback_result = result
 
-                # Mark node status in DCPGStore
                 node = self.get_node(entry.node_id)
                 if node:
                     node.status = "ROLLED_BACK"
@@ -3527,7 +3246,6 @@ class InProcessDCPGStore:
                     node.metadata["status"] = "ROLLED_BACK"
                     node.metadata["compensating_tool"] = compensating_tool
 
-                # Record compensating edge in DCPGStore
                 comp_node_id = f"compensating_{entry.tool_name}_{entry.lamport_clock}_{getattr(entry, 'execution_seq', 0)}"
                 self.add_node(
                     trace_id=trace_dcpg_id,
@@ -3538,7 +3256,7 @@ class InProcessDCPGStore:
                     node_id=comp_node_id,
                     lamport_clock=entry.lamport_clock + 1,
                     branch_id=getattr(entry, "branch_id", "main"),
-                    execution_seq=next_execution_seq()
+                    execution_seq=next_execution_seq(),
                 )
                 self.add_edge(
                     trace_id=trace_dcpg_id,
@@ -3547,7 +3265,7 @@ class InProcessDCPGStore:
                     flow_class="SAGA_ROLLBACK_COMPENSATING",
                     detection_tier="SAGA_ROLLBACK",
                     confidence_score=1.0,
-                    edge_type="SAGA_COMPENSATION"
+                    edge_type="SAGA_COMPENSATION",
                 )
 
                 rollback_plan.append({
@@ -3559,12 +3277,14 @@ class InProcessDCPGStore:
                     "result": result,
                     "lamport_clock": entry.lamport_clock,
                     "branch_id": getattr(entry, "branch_id", "main"),
-                    "execution_seq": getattr(entry, "execution_seq", 0)
+                    "execution_seq": getattr(entry, "execution_seq", 0),
                 })
 
             if not rollback_plan:
-                # Graph-level fallback: Compensate executed prior nodes in DCPG graph
-                trace_nodes = [n for n in self.get_nodes(trace_dcpg_id) if n.status != "ROLLED_BACK" and n.status != "BLOCKED" and n.node_type != "SINK"]
+                trace_nodes = [
+                    n for n in self.get_nodes(trace_dcpg_id)
+                    if n.status not in ("ROLLED_BACK", "BLOCKED") and n.node_type != "SINK"
+                ]
                 for p_node in reversed(trace_nodes):
                     if p_node.node_id in visited_node_ids:
                         continue
@@ -3581,7 +3301,7 @@ class InProcessDCPGStore:
                         status="ROLLED_BACK",
                         lamport_clock=p_node.lamport_clock + 1,
                         branch_id=getattr(p_node, "branch_id", "main"),
-                        execution_seq=next_execution_seq()
+                        execution_seq=next_execution_seq(),
                     )
                     self.add_edge(
                         trace_id=trace_dcpg_id,
@@ -3590,7 +3310,7 @@ class InProcessDCPGStore:
                         flow_class="SAGA_ROLLBACK_COMPENSATING",
                         detection_tier="SAGA_ROLLBACK",
                         confidence_score=1.0,
-                        edge_type="SAGA_COMPENSATION"
+                        edge_type="SAGA_COMPENSATION",
                     )
                     rollback_plan.append({
                         "node_id": p_node.node_id,
@@ -3601,10 +3321,9 @@ class InProcessDCPGStore:
                         "result": "PLANNED",
                         "lamport_clock": p_node.lamport_clock,
                         "branch_id": getattr(p_node, "branch_id", "main"),
-                        "execution_seq": 0
+                        "execution_seq": 0,
                     })
 
-            # Automatic State Snapshot Checkpoint Rewind
             restored_state = self.restore_last_clean_snapshot(trace_dcpg_id)
             if restored_state is not None:
                 self._last_restored_states[trace_dcpg_id] = copy.deepcopy(restored_state)
@@ -3617,7 +3336,7 @@ class InProcessDCPGStore:
                     "result": restored_state,
                     "lamport_clock": 0,
                     "branch_id": "main",
-                    "execution_seq": 0
+                    "execution_seq": 0,
                 })
 
             return rollback_plan
@@ -3627,19 +3346,23 @@ class InProcessDCPGStore:
 DCPGStore = InProcessDCPGStore
 _global_dcpg_store = InProcessDCPGStore()
 
+
 def get_dcpg_store() -> InProcessDCPGStore:
     return _global_dcpg_store
+
 
 def register_compensating_action(
     tool_name: str,
     compensating_tool_name: str,
     arg_extractor_fn: Any,
-    callable_fn: Optional[Any] = None
+    callable_fn: Optional[Any] = None,
 ) -> None:
     _global_dcpg_store.register_compensating_action(tool_name, compensating_tool_name, arg_extractor_fn, callable_fn)
 
+
 def execute_saga_rollback(trace_dcpg_id: str) -> List[Dict[str, Any]]:
     return _global_dcpg_store.execute_saga_rollback(trace_dcpg_id)
+
 
 def record_execution_step(
     trace_id: str,
@@ -3650,7 +3373,7 @@ def record_execution_step(
     timestamp: Optional[float] = None,
     lamport_clock: int = 0,
     branch_id: str = "main",
-    execution_seq: Optional[int] = None
+    execution_seq: Optional[int] = None,
 ) -> SagaExecutionEntry:
     return _global_dcpg_store.record_execution_step(
         trace_id=trace_id,
@@ -3661,11 +3384,13 @@ def record_execution_step(
         timestamp=timestamp,
         lamport_clock=lamport_clock,
         branch_id=branch_id,
-        execution_seq=execution_seq
+        execution_seq=execution_seq,
     )
+
 
 def get_execution_ledger(trace_id: str) -> List[SagaExecutionEntry]:
     return _global_dcpg_store.get_execution_ledger(trace_id)
+
 
 def register_state_snapshot(
     trace_id: str,
@@ -3673,7 +3398,7 @@ def register_state_snapshot(
     lamport_clock: int = 0,
     branch_id: str = "main",
     execution_seq: Optional[int] = None,
-    is_clean: bool = True
+    is_clean: bool = True,
 ) -> StateSnapshotRecord:
     return _global_dcpg_store.register_state_snapshot(
         trace_id=trace_id,
@@ -3681,14 +3406,17 @@ def register_state_snapshot(
         lamport_clock=lamport_clock,
         branch_id=branch_id,
         execution_seq=execution_seq,
-        is_clean=is_clean
+        is_clean=is_clean,
     )
+
 
 def restore_last_clean_snapshot(trace_id: str) -> Optional[Dict[str, Any]]:
     return _global_dcpg_store.restore_last_clean_snapshot(trace_id)
 
+
 def get_last_restored_state(trace_id: str) -> Optional[Dict[str, Any]]:
     return _global_dcpg_store.get_last_restored_state(trace_id)
+
 
 def get_state_snapshots(trace_id: str) -> List[StateSnapshotRecord]:
     return _global_dcpg_store.get_state_snapshots(trace_id)
@@ -3698,8 +3426,6 @@ def get_state_snapshots(trace_id: str) -> List[StateSnapshotRecord]:
 try:
     _ = CausantContextEnvelope(trace_id="__warmup__")
     _global_dcpg_store.add_node("__warmup__", "SOURCE", "__warmup__", "__warmup__", False)
-    _global_dcpg_store.clear("__warmup__")
+    _global_dcpg_store.clear_trace("__warmup__")
 except Exception:
     pass
-
-

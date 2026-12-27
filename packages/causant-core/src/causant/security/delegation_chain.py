@@ -44,6 +44,19 @@ class DelegationChainError(PermissionError):
         self.message = message
         self.violation_code = violation_code
         self.details = details or {}
+        try:
+            from causant.server.event_client import emit_control_plane_event
+            emit_control_plane_event({
+                "agent_id": "delegation_broker",
+                "tool_name": "delegation_chain",
+                "category": "DELEGATION",
+                "disposition": "DENY",
+                "violation_code": violation_code,
+                "asi_codes": ["ASI03"],
+                "reason": message,
+            })
+        except Exception:
+            pass
 
 
 @dataclass(frozen=True)

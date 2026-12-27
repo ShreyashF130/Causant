@@ -107,6 +107,7 @@ from causant.integrations import (
     dispatch_enterprise_integrations,
 )
 from causant.warmup import warmup
+from causant.integrations.auto_instrument import instrument, principal, uninstrument
 from causant.privacy import (
     encrypt_telemetry_value,
     decrypt_telemetry_value,
@@ -188,6 +189,9 @@ __all__ = [
     "protect_crewai",
     "protect_autogen",
     "protect_agent",
+    "instrument",
+    "principal",
+    "uninstrument",
     "get_current_cce",
     "set_current_cce",
     "causant_cce_reducer",

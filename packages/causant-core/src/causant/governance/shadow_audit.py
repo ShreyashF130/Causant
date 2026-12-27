@@ -12,6 +12,7 @@ via `simulate_enforce_replay()` before flipping to `mode="enforce"`.
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
 import time
@@ -20,8 +21,11 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Deque, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from causant.security.privacy_guard import FieldPrivacyPolicy
+from causant.state.backend import StateBackend, resolve_store_backend
 from causant.state.dcpg_store import _infer_tool_category_name, is_read_only_tool_name
 from causant.telemetry.acs_otel import ACS_VERSION
+
+_SHADOW_BACKEND_PREFIX = "shadow_obs:"
 
 _SENSITIVE_KEY_HINTS: Tuple[str, ...] = (
     "ssn", "social_security", "iban", "account_number", "routing_number",
@@ -56,11 +60,71 @@ class ShadowDecisionRecord:
 
 
 class ShadowObservationStore:
-    """Thread-safe bounded store of `mode="shadow"` evaluation records."""
+    """Thread-safe bounded store of `mode="shadow"` evaluation records with optional JSONL & StateBackend persistence."""
 
-    def __init__(self, max_records: int = 10_000):
+    def __init__(
+        self,
+        max_records: int = 10_000,
+        *,
+        backend: Optional[StateBackend] = None,
+        jsonl_path: Optional[str] = None,
+    ):
         self._lock = threading.Lock()
         self._records: Deque[ShadowDecisionRecord] = deque(maxlen=max_records)
+        self._backend: Optional[StateBackend] = resolve_store_backend(backend) if backend is not None else None
+        self._jsonl_path: Optional[str] = str(jsonl_path) if jsonl_path else None
+        self._seq = 0
+
+    def _append_jsonl(self, rec: ShadowDecisionRecord) -> None:
+        if not self._jsonl_path:
+            return
+        parent = os.path.dirname(os.path.abspath(self._jsonl_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        # Write redacted structural metadata only — never raw PII values
+        line = json.dumps(rec.to_dict(), sort_keys=True, ensure_ascii=True) + "\n"
+        with open(self._jsonl_path, "a", encoding="utf-8") as fh:
+            fh.write(line)
+            fh.flush()
+
+    @classmethod
+    def from_jsonl(cls, path: str, max_records: int = 100_000) -> "ShadowObservationStore":
+        """Loads shadow observation records from a JSONL file into a fresh store."""
+        store = cls(max_records=max_records)
+        if not path or not os.path.exists(path):
+            return store
+        with open(path, "r", encoding="utf-8") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    data = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                rec = ShadowDecisionRecord(
+                    trace_id=str(data.get("trace_id") or ""),
+                    agent_id=_normalize_logical_agent_name(str(data.get("agent_id") or "unknown_agent")),
+                    tool_name=str(data.get("tool_name") or ""),
+                    would_decide=str(data.get("would_decide") or "ALLOW").upper(),
+                    violation_code=data.get("violation_code"),
+                    reason=str(data.get("reason") or ""),
+                    observed_keys=sorted({str(k) for k in (data.get("observed_keys") or ()) if k}),
+                    tool_category=str(data.get("tool_category") or "READ").upper(),
+                    is_read_only=bool(data.get("is_read_only", True)),
+                    provider_name=str(data.get("provider_name") or "causant-local-onnx"),
+                    model_id=str(data.get("model_id") or "deberta-v3-injection-onnx"),
+                    mcp_server=str(data.get("mcp_server") or ""),
+                    manifest_hash=str(data.get("manifest_hash") or ""),
+                    caller_agent=_normalize_logical_agent_name(str(data.get("caller_agent"))) if data.get("caller_agent") else "",
+                    is_tainted=bool(data.get("is_tainted", False)),
+                    label=str(data.get("label") or "benign").lower(),
+                    timestamp=float(data.get("timestamp") or time.time()),
+                )
+                store._records.append(rec)
+        return store
 
     def record(
         self,
@@ -104,6 +168,14 @@ class ShadowObservationStore:
         )
         with self._lock:
             self._records.append(rec)
+            self._seq += 1
+            seq = self._seq
+            self._append_jsonl(rec)
+        if self._backend is not None:
+            try:
+                self._backend.set(f"{_SHADOW_BACKEND_PREFIX}{rec.trace_id}:{seq}", rec.to_dict())
+            except Exception:
+                pass
         return rec
 
     def snapshot(self) -> List[ShadowDecisionRecord]:

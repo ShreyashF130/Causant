@@ -22,6 +22,7 @@ import time
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
+from causant.server.event_client import emit_control_plane_event
 from causant.state.backend import StateBackend, resolve_store_backend
 from causant.telemetry.acs_otel import emit_acs_otel_span
 
@@ -73,6 +74,16 @@ class CascadeCircuitBreaker:
                 key, amount_cents, limit_cents, ttl_seconds=self.ttl_seconds
             )
             if not allowed:
+                emit_control_plane_event({
+                    "trace_id": trace_id,
+                    "agent_id": "cascade_breaker",
+                    "tool_name": "cumulative_spend",
+                    "category": "CASCADE_BREAKER",
+                    "disposition": "DENY",
+                    "violation_code": "SALAMI_SPEND_CAP_EXCEEDED",
+                    "asi_codes": ["ASI08"],
+                    "reason": f"Cumulative spend cap exceeded ({round(total_cents/100.0,2)}/{round(limit_cents/100.0,2)})",
+                })
                 return (
                     False,
                     CASCADE_CIRCUIT_BREAKER_TRIPPED,
@@ -102,6 +113,16 @@ class CascadeCircuitBreaker:
         try:
             allowed, new_count = self._backend.consume_counter_cap(key, cap, ttl_seconds=self.ttl_seconds)
             if not allowed:
+                emit_control_plane_event({
+                    "trace_id": trace_id,
+                    "agent_id": "cascade_breaker",
+                    "tool_name": "handoff_velocity",
+                    "category": "CASCADE_BREAKER",
+                    "disposition": "DENY",
+                    "violation_code": CASCADE_CIRCUIT_BREAKER_TRIPPED,
+                    "asi_codes": ["ASI08"],
+                    "reason": f"Handoff velocity cap exceeded ({new_count}/{cap})",
+                })
                 return (
                     False,
                     CASCADE_CIRCUIT_BREAKER_TRIPPED,
@@ -129,6 +150,16 @@ class CascadeCircuitBreaker:
         try:
             allowed, new_count = self._backend.consume_counter_cap(key, cap, ttl_seconds=self.ttl_seconds)
             if not allowed:
+                emit_control_plane_event({
+                    "trace_id": trace_id,
+                    "agent_id": "cascade_breaker",
+                    "tool_name": tool_name,
+                    "category": "CASCADE_BREAKER",
+                    "disposition": "DENY",
+                    "violation_code": CASCADE_CIRCUIT_BREAKER_TRIPPED,
+                    "asi_codes": ["ASI08"],
+                    "reason": f"Feedback loop detected on '{tool_name}' ({new_count}/{cap})",
+                })
                 return (
                     False,
                     CASCADE_CIRCUIT_BREAKER_TRIPPED,
@@ -238,6 +269,15 @@ class ReGroundingGate:
                 f"{v_code}: High-stakes {tool_category} action at delegation depth {delegation_depth} "
                 f"drifted from grounded source-of-record values: {drifted}"
             )
+            emit_control_plane_event({
+                "agent_id": "regrounding_gate",
+                "tool_name": str(tool_category),
+                "category": "REGROUNDING",
+                "disposition": "DENY",
+                "violation_code": v_code,
+                "asi_codes": ["ASI08"],
+                "reason": reason,
+            })
             return False, v_code, reason, {"drifted": drifted, "fail_mode": fail_mode, "owasp_asi_codes": ["ASI08"]}
         return True, None, "GROUNDED", {}
 

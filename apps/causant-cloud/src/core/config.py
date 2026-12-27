@@ -29,4 +29,8 @@ class Settings(BaseSettings):
 
 @lru_cache()
 def get_settings() -> Settings:
-    return Settings()
+    s = Settings()
+    env_mode = os.getenv("CAUSANT_ENV", "dev").strip().lower()
+    if env_mode in ("prod", "production") and not os.getenv("CAUSANT_DEPLOYMENT_MODE"):
+        s.CAUSANT_DEPLOYMENT_MODE = "CONTROL_PLANE"
+    return s

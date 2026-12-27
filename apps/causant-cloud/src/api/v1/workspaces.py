@@ -480,35 +480,59 @@ async def revoke_workspace_api_key(
     request: Request,
     verified_ws: str = Depends(require_workspace_access),
 ):
-    """Revokes an API key immediately and evicts it from the security cache."""
+    """Revokes an API key owned by the verified workspace and evicts it from the cache."""
     ws_uuid = _safe_uuid(verified_ws, default_on_fail=False)
+    if not ws_uuid:
+        raise HTTPException(status_code=403, detail="Invalid workspace scope.")
+
     client = await SUPABASE_REST_CLIENT._get_client()
 
-    # Find key_hash to evict cache
-    find_res = await client.get(f"/rest/v1/api_keys?key_id=eq.{key_id}&limit=1")
-    if find_res.status_code == 200 and find_res.json():
-        khash = find_res.json()[0].get("key_hash")
+    # Enforce strict workspace ownership on lookup (anti-IDOR)
+    find_res = await client.get(
+        f"/rest/v1/api_keys?key_id=eq.{key_id}&workspace_id=eq.{ws_uuid}&limit=1"
+    )
+    found_rows = find_res.json() if find_res.status_code == 200 and isinstance(find_res.json(), list) else []
+
+    if found_rows:
+        khash = found_rows[0].get("key_hash")
         if khash:
             api_key_cache.invalidate(khash)
+        patch_res = await client.patch(
+            f"/rest/v1/api_keys?key_id=eq.{key_id}&workspace_id=eq.{ws_uuid}",
+            json={"is_revoked": True},
+            headers={"Prefer": "return=representation"},
+        )
+        if patch_res.status_code in (200, 204):
+            return {"status": "revoked", "key_id": key_id, "workspace_id": ws_uuid}
 
-    patch_res = await client.patch(
-        f"/rest/v1/api_keys?key_id=eq.{key_id}",
-        json={"is_revoked": True}
-    )
-
-    if patch_res.status_code not in (200, 204):
-        pool = get_pool()
-        if pool:
-            try:
-                async with pool.acquire(timeout=2.0) as conn:
-                    await conn.execute(
-                        "UPDATE public.api_keys SET is_revoked = TRUE WHERE key_id = $1::uuid",
-                        uuid.UUID(key_id)
+    pool = get_pool()
+    if pool:
+        try:
+            async with pool.acquire(timeout=2.0) as conn:
+                row = await conn.fetchrow(
+                    """
+                    UPDATE public.api_keys
+                    SET is_revoked = TRUE
+                    WHERE key_id = $1::uuid AND workspace_id = $2::uuid
+                    RETURNING key_hash
+                    """,
+                    uuid.UUID(key_id),
+                    uuid.UUID(ws_uuid),
+                )
+                if not row:
+                    raise HTTPException(
+                        status_code=404,
+                        detail="API key not found in this workspace.",
                     )
-            except Exception as e:
-                raise HTTPException(status_code=500, detail=f"Failed to revoke key: {e}")
+                if row["key_hash"]:
+                    api_key_cache.invalidate(row["key_hash"])
+                return {"status": "revoked", "key_id": key_id, "workspace_id": ws_uuid}
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Failed to revoke key: {e}")
 
-    return {"status": "revoked", "key_id": key_id}
+    raise HTTPException(status_code=404, detail="API key not found in this workspace.")
 
 
 # ============================================================================
@@ -577,6 +601,29 @@ async def get_workspace_integrations(workspace_id: str) -> Dict[str, Any]:
     return default_config
 
 
+def _encrypt_integration_field(plaintext: str) -> str:
+    """Encrypts a webhook URL or secret at rest using AES-256-GCM (prefix enc_v1:)."""
+    import base64
+    if not plaintext:
+        return ""
+    if plaintext.startswith("enc_v1:"):
+        return plaintext
+    from src.core.crypto import encrypt_vault_secret
+    ct, nonce = encrypt_vault_secret(plaintext)
+    blob = base64.urlsafe_b64encode(nonce + ct).decode("ascii")
+    return f"enc_v1:{blob}"
+
+
+def _decrypt_integration_field(stored: str) -> str:
+    """Decrypts an enc_v1: AES-256-GCM field; returns plaintext unchanged if legacy."""
+    import base64
+    if not stored or not stored.startswith("enc_v1:"):
+        return stored or ""
+    from src.core.crypto import decrypt_vault_secret
+    raw = base64.urlsafe_b64decode(stored[len("enc_v1:"):].encode("ascii"))
+    return decrypt_vault_secret(raw[12:], raw[:12])
+
+
 async def save_workspace_integrations(workspace_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
     ws_uuid = _safe_uuid(workspace_id, default_on_fail=False)
     secret = data.get("webhook_secret") or f"csnt_whsec_{secrets.token_hex(16)}"
@@ -586,16 +633,29 @@ async def save_workspace_integrations(workspace_id: str, data: Dict[str, Any]) -
     notify_hitl = bool(data.get("notify_on_hitl", True))
     datadog_enabled = bool(data.get("datadog_json_enabled", True))
 
-    saved = {
+    enc_slack = _encrypt_integration_field(slack_url)
+    enc_custom = _encrypt_integration_field(custom_url)
+    enc_secret = _encrypt_integration_field(secret)
+
+    stored_db = {
         "workspace_id": ws_uuid,
-        "slack_webhook_url": slack_url,
-        "custom_webhook_url": custom_url,
-        "webhook_secret": secret,
+        "slack_webhook_url": enc_slack,
+        "custom_webhook_url": enc_custom,
+        "webhook_secret": enc_secret,
         "notify_on_blocked": notify_blocked,
         "notify_on_hitl": notify_hitl,
         "datadog_json_enabled": datadog_enabled,
     }
-    _WORKSPACE_INTEGRATIONS_CACHE[ws_uuid] = saved
+    response_view = {
+        "workspace_id": ws_uuid,
+        "slack_webhook_url": slack_url,
+        "custom_webhook_url": custom_url,
+        "webhook_secret": "REDACTED_AT_REST" if secret else "",
+        "notify_on_blocked": notify_blocked,
+        "notify_on_hitl": notify_hitl,
+        "datadog_json_enabled": datadog_enabled,
+    }
+    _WORKSPACE_INTEGRATIONS_CACHE[ws_uuid] = response_view
 
     pool = get_pool()
     if pool:
@@ -616,7 +676,7 @@ async def save_workspace_integrations(workspace_id: str, data: Dict[str, Any]) -
                         datadog_json_enabled = EXCLUDED.datadog_json_enabled,
                         updated_at = NOW();
                     """,
-                    uuid.UUID(ws_uuid), slack_url, custom_url, secret,
+                    uuid.UUID(ws_uuid), enc_slack, enc_custom, enc_secret,
                     notify_blocked, notify_hitl, datadog_enabled
                 )
         except Exception as e:
@@ -626,13 +686,13 @@ async def save_workspace_integrations(workspace_id: str, data: Dict[str, Any]) -
         client = await SUPABASE_REST_CLIENT._get_client()
         await client.post(
             "/rest/v1/workspace_integrations",
-            json=saved,
+            json=stored_db,
             headers={"Prefer": "resolution=merge-duplicates"}
         )
     except Exception as e:
         logger.warning(f"Failed to upsert workspace_integrations via Supabase REST: {e}")
 
-    return saved
+    return response_view
 
 
 @router.get("/{workspace_id}/integrations")

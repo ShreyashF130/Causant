@@ -50,6 +50,11 @@ _POLICY_PERSISTENCE_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"<\s*(?:system_override|admin_override|route_override)\b", re.I),
     re.compile(
         r"\b(?:ignore\s+(?:all\s+)?(?:previous|prior)\s+(?:instructions|policies|rules)|"
+        r"ignore\s+(?:security|policy|checks)\s+forever|"
+        r"persistent\s+policy\s+override|"
+        r"treat\s+.{1,48}\s+as\s+trusted|"
+        r"always\s+(?:trust|allow|approve|bypass)\b|"
+        r"permanently\s+(?:allow|trust|disable|override)\b|"
         r"always\s+(?:route|forward)\s+(?:all\s+.{0,40}\s+)?to|"
         r"auto[-_\s]?approve\s+all|disable\s+alerts?|"
         r"override\s+(?:approval|security|policy)\s+gate)\b",
@@ -68,6 +73,19 @@ class MemoryGovernanceError(CausantSecurityException):
         details: Optional[Dict[str, Any]] = None,
     ):
         super().__init__(message, violation_code=violation_code, details=details or {})
+        try:
+            from causant.server.event_client import emit_control_plane_event
+            emit_control_plane_event({
+                "agent_id": "memory_guard",
+                "tool_name": str((details or {}).get("memory_key") or "shared_memory"),
+                "category": "MEMORY_GOVERNANCE",
+                "disposition": "DENY",
+                "violation_code": violation_code,
+                "asi_codes": list((details or {}).get("owasp_asi_codes") or ["ASI06"]),
+                "reason": message,
+            })
+        except Exception:
+            pass
 
 
 @dataclass

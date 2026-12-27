@@ -155,40 +155,11 @@ class SupabaseRestClient:
             return False
 
     async def upsert_session(self, session_data: Dict[str, Any]) -> bool:
-        """Upserts a telemetry session record into public.telemetry_sessions and public.agent_sessions."""
+        """Upserts a metadata-only telemetry session record into public.telemetry_sessions."""
         if not self.is_configured():
             return False
         client = await self._get_client()
         try:
-            # Also provision in legacy agent_sessions to satisfy FK constraints
-            try:
-                import uuid
-                sid_raw = str(session_data.get("session_id", ""))
-                ws_raw = str(session_data.get("workspace_id", ""))
-                try:
-                    sid_uuid = str(uuid.UUID(sid_raw))
-                except Exception:
-                    sid_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, sid_raw))
-                try:
-                    ws_uuid = str(uuid.UUID(ws_raw))
-                except Exception:
-                    ws_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, ws_raw))
-
-                await self.ensure_workspace(ws_uuid)
-                await client.post(
-                    "/rest/v1/agent_sessions",
-                    headers={"Prefer": "resolution=merge-duplicates"},
-                    json={
-                        "session_id": sid_uuid,
-                        "workspace_id": ws_uuid,
-                        "external_session_id": sid_raw,
-                        "agent_label": str(session_data.get("source_repo", "causant-sdk")),
-                        "system_goal": str(session_data.get("topology_type", "HYBRID_COMPOSITE"))
-                    }
-                )
-            except Exception:
-                pass
-
             sid = session_data.get("session_id")
             if sid and session_data.get("verdict") in ("ALLOW", "IN_PROGRESS"):
                 try:
@@ -291,8 +262,12 @@ class SupabaseRestClient:
                     "execution_seq": int(n.get("execution_seq", 0)),
                     "branch_id": str(n.get("branch_id", "main")),
                     "tool_name": tool_name_val,
-                    "tool_args": n.get("tool_args", {}) if isinstance(n.get("tool_args"), (dict, list)) else {},
-                    "tool_result": str(n.get("tool_result", "")) if n.get("tool_result") is not None else None,
+                    # Zero-dollar metadata-only storage: strip raw tool_args values & tool_result bodies
+                    "tool_args": {
+                        "storage_mode": "METADATA_ONLY",
+                        "observed_keys": sorted({str(k) for k in n.get("tool_args", {}).keys()}) if isinstance(n.get("tool_args"), dict) else [],
+                    },
+                    "tool_result": None,
                     "is_tainted": bool(n.get("is_tainted", False)),
                     "taint_status": str(n.get("taint_status", "CLEAN")),
                     "risk_score": float(n.get("risk_score", 0.0)),

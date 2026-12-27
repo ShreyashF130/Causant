@@ -165,9 +165,10 @@ async def threat_event_stream(
     if workspace_id and workspace_id.strip() and workspace_id.strip() not in ("{workspace_id}", "undefined", "null"):
         target_ws = await require_workspace_access(workspace_id.strip(), request)
     else:
-        target_ws = DEFAULT_WORKSPACE_ID
-        if not is_unauth_dev_mode():
-            target_ws = await require_workspace_access(DEFAULT_WORKSPACE_ID, request)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Explicit workspace_id is required for telemetry event streams.",
+        )
 
     pool = getattr(request.app.state, "db_pool", None)
     if not pool:

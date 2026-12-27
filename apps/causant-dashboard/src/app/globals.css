@@ -1,0 +1,46 @@
+@import "tailwindcss";
+
+/* 
+  Tailwind v4 Theme Configuration 
+  The "Linear / Vercel Architectural Monochrome" Identity System for Causant v2
+*/
+@theme {
+  --font-mono: var(--font-mono), "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --font-sans: var(--font-sans), Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+
+  --color-obsidian-950: #020202;
+  --color-obsidian-900: #050505;
+  --color-obsidian-850: #080808;
+  --color-obsidian-800: #0C0C0D;
+  --color-obsidian-750: #121214;
+}
+
+@layer base {
+  body {
+    background-color: #050505;
+    color: #f4f4f5;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+
+  ::selection {
+    background-color: #ffffff;
+    color: #000000;
+  }
+}
+
+@layer utilities {
+  /* Hairline Architectural Grid Pattern */
+  .bg-architectural-grid {
+    background-size: 48px 48px;
+    background-image: 
+      linear-gradient(to right, rgba(255, 255, 255, 0.035) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(255, 255, 255, 0.035) 1px, transparent 1px);
+  }
+
+  .bg-architectural-dots {
+    background-size: 24px 24px;
+    background-image: radial-gradient(circle, rgba(255, 255, 255, 0.06) 1px, transparent 1px);
+  }
+}

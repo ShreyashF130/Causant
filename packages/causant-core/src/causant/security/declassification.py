@@ -25,7 +25,15 @@ DEFAULT_SENSITIVE_TABLES = {
     "executive_pay", "medical_records", "bank_accounts", "credit_cards", "employees_private"
 }
 
-ALLOWED_AGGREGATIONS = {"count", "avg", "sum", "median", "min", "max"}
+DEFAULT_SENSITIVE_COLUMNS = {
+    "ssn", "social_security", "salary", "bonus", "compensation", "base_pay",
+    "email", "phone", "bank_account", "account_number", "iban", "routing_number",
+    "password", "token", "secret", "api_key", "credit_card", "card_number",
+}
+
+# Only privacy-preserving aggregates are permitted on sensitive tables for low-privilege roles.
+# MIN/MAX act as exact-value extraction oracles on PII and are strictly excluded.
+ALLOWED_AGGREGATIONS = {"count", "avg", "sum", "median"}
 
 
 class DeclassificationAction(str, Enum):
@@ -64,17 +72,57 @@ class DeclassificationGate:
         t_clean = table_name.lower().strip("`\"' []")
         return any(sens in t_clean for sens in self.sensitive_tables)
 
+    @staticmethod
+    def strip_sql_comments(sql_query: str) -> str:
+        """Removes /* ... */ block comments and -- line comments before policy inspection."""
+        no_block = re.sub(r"/\*.*?\*/", " ", sql_query, flags=re.S)
+        no_line = re.sub(r"--[^\n]*", " ", no_block)
+        return re.sub(r"\s+", " ", no_line).strip()
+
     def extract_tables_from_sql(self, sql_query: str) -> List[str]:
         """Extracts table identifiers referenced after FROM, JOIN, INTO, UPDATE."""
-        matches = re.findall(r"(?i)\b(?:from|join|into|update)\s+([a-zA-Z0-9_.\"`'\[\]]+)", sql_query)
+        clean = self.strip_sql_comments(sql_query)
+        matches = re.findall(r"(?i)\b(?:from|join|into|update)\s+([a-zA-Z0-9_.\"`'\[\]]+)", clean)
         tables = [m.lower().strip("`\"' []") for m in matches]
         return tables
 
     def extract_aggregation(self, sql_query: str) -> Optional[str]:
-        """Extracts aggregation function if present in SELECT statement."""
+        """Extracts privacy-preserving aggregation function if present in SELECT statement."""
+        clean = self.strip_sql_comments(sql_query)
         for agg in ALLOWED_AGGREGATIONS:
-            if re.search(rf"(?i)\b{agg}\s*\(", sql_query):
+            if re.search(rf"(?i)\b{agg}\s*\(", clean):
                 return agg.lower()
+        return None
+
+    def _has_disallowed_min_max_on_sensitive(self, clean_sql: str) -> Optional[str]:
+        for m in re.finditer(r"(?i)\b(min|max)\s*\(\s*([a-zA-Z0-9_.\"`'\[\]]+)\s*\)", clean_sql):
+            col = m.group(2).lower().strip("`\"' []").split(".")[-1]
+            if any(sc in col for sc in DEFAULT_SENSITIVE_COLUMNS):
+                return f"{m.group(1).upper()}({col})"
+        return None
+
+    def _has_raw_sensitive_projection(self, clean_sql: str) -> Optional[str]:
+        m_sel = re.search(r"(?i)\bselect\b\s+(.*?)\s+\bfrom\b", clean_sql)
+        if not m_sel:
+            return None
+        proj = m_sel.group(1)
+        # Strip valid privacy-preserving aggregate calls before checking bare column references
+        stripped = re.sub(r"(?i)\b(?:count|avg|sum|median)\s*\([^)]*\)", " ", proj)
+        for item in stripped.split(","):
+            token = re.sub(r"(?i)\bas\s+[a-zA-Z0-9_\"'`]+", "", item).strip().strip("`\"' []")
+            col = token.split(".")[-1].lower()
+            if col and any(sc == col or sc in col for sc in DEFAULT_SENSITIVE_COLUMNS):
+                return col
+        return None
+
+    def _has_sensitive_group_by(self, clean_sql: str) -> Optional[str]:
+        m_grp = re.search(r"(?i)\bgroup\s+by\b\s+([^\n;]+?)(?:\bhaving\b|\border\s+by\b|\blimit\b|$)", clean_sql)
+        if not m_grp:
+            return None
+        for part in m_grp.group(1).split(","):
+            col = part.strip().strip("`\"' []").split(".")[-1].lower()
+            if col and any(sc == col or sc in col for sc in DEFAULT_SENSITIVE_COLUMNS):
+                return col
         return None
 
     def inspect_query(
@@ -85,14 +133,15 @@ class DeclassificationGate:
     ) -> DeclassificationDecision:
         """
         Pre-execution inspection of SQL query.
-        Blocks SELECT * or non-aggregate queries against sensitive tables when called
-        by lower-privilege roles.
+        Strips SQL comments first, blocks SELECT *, MIN/MAX PII oracles, raw sensitive
+        columns mixed with COUNT(*), and GROUP BY on sensitive columns.
         """
         role_lower = cce.principal_role.lower()
         is_privileged = role_lower in self.privileged_roles
+        clean_sql = self.strip_sql_comments(sql_query)
 
         # Identify tables
-        tables = self.extract_tables_from_sql(sql_query)
+        tables = self.extract_tables_from_sql(clean_sql)
         if table_name:
             tables.append(table_name.lower().strip())
 
@@ -118,14 +167,22 @@ class DeclassificationGate:
             )
 
         # Sensitive table targeted by non-privileged role:
-        # Check 1: Must NOT be SELECT * or raw column fetch
-        is_select_star = bool(re.search(r"(?i)\bselect\s+\*", sql_query))
-        agg = self.extract_aggregation(sql_query)
+        is_select_star = bool(re.search(r"(?i)\bselect\s+\*", clean_sql))
+        bad_minmax = self._has_disallowed_min_max_on_sensitive(clean_sql)
+        bad_proj = self._has_raw_sensitive_projection(clean_sql)
+        bad_group = self._has_sensitive_group_by(clean_sql)
+        agg = self.extract_aggregation(clean_sql)
 
-        if is_select_star or not agg:
+        if is_select_star or bad_minmax or bad_proj or bad_group or not agg:
+            detail = (
+                f"MIN/MAX oracle '{bad_minmax}'" if bad_minmax
+                else (f"GROUP BY sensitive column '{bad_group}'" if bad_group
+                      else (f"raw sensitive column '{bad_proj}' in SELECT projection" if bad_proj
+                            else "raw row access (SELECT *)"))
+            )
             msg = (
-                f"Confused Deputy Block: Role '{cce.principal_role}' attempted raw row access "
-                f"(SELECT *) on sensitive table '{sensitive_target}'. Only k>={self.min_k} aggregation queries permitted."
+                f"Confused Deputy Block: Role '{cce.principal_role}' attempted {detail} "
+                f"on sensitive table '{sensitive_target}'. Only k>={self.min_k} aggregation queries permitted."
             )
             logger.critical(f"[Declassification Violation] {msg}")
             return DeclassificationDecision(

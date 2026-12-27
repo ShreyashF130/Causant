@@ -139,33 +139,46 @@ async def create_checkout_session(
 async def stripe_webhook(request: Request, conn: asyncpg.Connection = Depends(get_db_conn)):
     """
     Listens for Stripe payment success events.
-    When a CISO pays, this instantly unlocks PRO features across the entire system.
+    Verifies stripe-signature via STRIPE_WEBHOOK_SECRET and fails closed with HTTP 501
+    when Stripe billing is not configured.
     """
-    payload = await request.body()
-    sig_header = request.headers.get("Stripe-Signature")
+    stripe_secret = os.getenv("STRIPE_SECRET_KEY", "").strip()
+    webhook_secret = os.getenv("STRIPE_WEBHOOK_SECRET", "").strip()
+    if not stripe_secret or not webhook_secret:
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail="Stripe webhook is not configured.",
+        )
 
-    """
+    payload = await request.body()
+    sig_header = request.headers.get("stripe-signature") or request.headers.get("Stripe-Signature")
+    if not sig_header:
+        raise HTTPException(status_code=400, detail="Missing Stripe-Signature header.")
+
     try:
-        event = stripe.Webhook.construct_event(payload, sig_header, STRIPE_WEBHOOK_SECRET)
+        import stripe
+        stripe.api_key = stripe_secret
+        event = stripe.Webhook.construct_event(payload, sig_header, webhook_secret)
+    except ImportError:
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail="Stripe SDK is not installed on this server.",
+        )
     except Exception as e:
         logger.error(f"Stripe Webhook Error: {str(e)}")
         raise HTTPException(status_code=400, detail="Invalid Stripe signature")
 
-    # If the subscription was created successfully...
-    if event['type'] == 'checkout.session.completed':
-        session = event['data']['object']
-        workspace_id = session.get('client_reference_id')
-        
-        if workspace_id:
-            # Upgrade the organization's plan type!
+    if event.get("type") == "checkout.session.completed":
+        session = event.get("data", {}).get("object", {})
+        workspace_id = session.get("client_reference_id")
+        if workspace_id and conn is not None:
             await conn.execute(
-                '''
-                UPDATE organizations SET plan_type = 'PRO' 
+                """
+                UPDATE organizations SET plan_type = 'PRO'
                 WHERE org_id = (SELECT org_id FROM workspaces WHERE workspace_id = $1)
-                ''',
-                workspace_id
+                """,
+                workspace_id,
             )
             logger.info(f"[*] Upgraded workspace {workspace_id} to PRO tier.")
-    """
-    
-    return {"status": "success"}
+
+    return {"status": "processed"}

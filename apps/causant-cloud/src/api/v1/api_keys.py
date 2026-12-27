@@ -38,17 +38,18 @@ async def generate_api_key_root(
             user_id
         )
     if not ws_id:
-        # Fallback to any workspace in system if local dev
-        ws_id = await conn.fetchval("SELECT workspace_id FROM public.workspaces LIMIT 1")
-    if not ws_id:
-        raise HTTPException(status_code=400, detail="No workspace found. Please create a workspace first.")
-    
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: user has no workspace membership.",
+        )
+
+    verified_ws = await require_workspace_access(str(ws_id), req)
     return await generate_api_key(
-        workspace_id=str(ws_id),
+        workspace_id=verified_ws,
         request=request,
         user_id=user_id,
-        verified_ws=str(ws_id),
-        conn=conn
+        verified_ws=verified_ws,
+        conn=conn,
     )
 
 @router.post("/{workspace_id}")

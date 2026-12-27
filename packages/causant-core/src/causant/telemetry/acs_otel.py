@@ -117,8 +117,13 @@ class ACSEnvelope:
 
 
 def build_acs_envelope(
-    decision: Any,
+    decision: Any = None,
     *,
+    status: Optional[str] = None,
+    action: Optional[str] = None,
+    violation_code: Optional[str] = None,
+    reason: Optional[str] = None,
+    owasp_asi_codes: Optional[Sequence[str]] = None,
     trace_id: str = "",
     tool_name: str = "",
     principal_id: str = "",
@@ -127,18 +132,27 @@ def build_acs_envelope(
     latency_ms: float = 0.0,
     metadata: Optional[Dict[str, Any]] = None,
 ) -> ACSEnvelope:
-    disp = map_pep_decision_to_acs(decision)
-    v_code = None if isinstance(decision, str) else getattr(decision, "violation_code", None)
-    reason = "" if isinstance(decision, str) else str(getattr(decision, "reason", "") or "")
-    asi = [] if isinstance(decision, str) else list(getattr(decision, "owasp_asi_codes", None) or [])
+    disp_source: Any = decision
+    if disp_source is None:
+        disp_source = action or status or ("DENY" if violation_code else "ALLOW")
+    disp = map_pep_decision_to_acs(disp_source)
+    v_code = violation_code if violation_code is not None else (
+        None if isinstance(decision, str) or decision is None else getattr(decision, "violation_code", None)
+    )
+    eff_reason = reason if reason is not None else (
+        "" if isinstance(decision, str) or decision is None else str(getattr(decision, "reason", "") or "")
+    )
+    eff_asi = list(owasp_asi_codes) if owasp_asi_codes is not None else (
+        [] if isinstance(decision, str) or decision is None else list(getattr(decision, "owasp_asi_codes", None) or [])
+    )
     return ACSEnvelope(
         acs_version=ACS_VERSION,
         disposition=disp.value,
         trace_id=str(trace_id or ""),
         tool_name=str(tool_name or ""),
         violation_code=v_code,
-        reason=str(redact_sensitive_text(reason)),
-        owasp_asi_codes=[str(c) for c in asi],
+        reason=str(redact_sensitive_text(eff_reason)),
+        owasp_asi_codes=[str(c) for c in eff_asi],
         principal_id=str(principal_id or ""),
         delegation_chain=[str(x) for x in (delegation_chain or ())],
         policy_version=str(policy_version),
@@ -148,10 +162,16 @@ def build_acs_envelope(
 
 
 def build_otel_genai_span(
-    decision: Any,
+    decision: Any = None,
     *,
     operation_name: str = "causant.pep.evaluate",
-    agent_name: str = "unknown_agent",
+    agent_name: Optional[str] = None,
+    agent_id: Optional[str] = None,
+    status: Optional[str] = None,
+    action: Optional[str] = None,
+    violation_code: Optional[str] = None,
+    reason: Optional[str] = None,
+    owasp_asi_codes: Optional[Sequence[str]] = None,
     provider_name: str = "causant-local-onnx",
     request_model: str = "deberta-v3-injection-onnx",
     trace_id: str = "",
@@ -161,10 +181,17 @@ def build_otel_genai_span(
     policy_version: str = "2.0.0",
     latency_ms: float = 0.0,
     extra_attributes: Optional[Dict[str, Any]] = None,
+    **extra_kwargs: Any,
 ) -> Dict[str, Any]:
     """Builds a PII/secret-redacted OpenTelemetry GenAI semantic-convention span record."""
+    eff_agent = str(agent_name or agent_id or "unknown_agent")
     env = build_acs_envelope(
         decision,
+        status=status,
+        action=action,
+        violation_code=violation_code,
+        reason=reason,
+        owasp_asi_codes=owasp_asi_codes,
         trace_id=trace_id,
         tool_name=tool_name,
         principal_id=principal_id,
@@ -174,7 +201,7 @@ def build_otel_genai_span(
     )
     attrs: Dict[str, Any] = {
         "gen_ai.operation.name": str(operation_name),
-        "gen_ai.agent.name": str(agent_name),
+        "gen_ai.agent.name": eff_agent,
         "gen_ai.provider.name": str(provider_name),
         "gen_ai.request.model": str(request_model),
         "causant.acs.version": ACS_VERSION,
@@ -194,6 +221,9 @@ def build_otel_genai_span(
         attrs["causant.reason"] = env.reason
     if extra_attributes:
         for k, v in extra_attributes.items():
+            attrs[str(k)] = redact_sensitive_text(v)
+    if extra_kwargs:
+        for k, v in extra_kwargs.items():
             attrs[str(k)] = redact_sensitive_text(v)
     return {
         "name": f"{operation_name}:{tool_name}" if tool_name else operation_name,
@@ -255,7 +285,7 @@ def get_acs_emitter() -> ACSTelemetryEmitter:
 
 
 def emit_acs_otel_span(
-    decision: Any,
+    decision: Any = None,
     emitter: Optional[ACSTelemetryEmitter] = None,
     **kwargs: Any,
 ) -> Dict[str, Any]:

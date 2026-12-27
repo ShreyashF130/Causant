@@ -12,7 +12,7 @@
 # # import logging
 # # from src.core.config import get_settings
 # # from src.core.database import init_db_pool, close_db_pool
-# # from src.core.rate_limiter import redis_client
+# # from src.core.rate_limiter import rate_limiter, redis_client
 
 
 # # # Import API Routers
@@ -156,7 +156,7 @@
 
 # from src.core.config import get_settings
 # from src.core.database import init_db_pool, close_db_pool, _pool
-# from src.core.rate_limiter import redis_client
+# from src.core.rate_limiter import rate_limiter, redis_client
 # from src.services.neurotaint_auditor import NeuroTaintAuditor
 
 # # Import API Routers
@@ -302,7 +302,7 @@ from fastapi.responses import JSONResponse
 
 from src.core.config import get_settings
 from src.core import database  # <--- FIXED: Import the module, not the variables
-from src.core.rate_limiter import redis_client
+from src.core.rate_limiter import rate_limiter, redis_client
 from src.services.neurotaint_auditor import NeuroTaintAuditor
 
 # Import API Routers
@@ -320,12 +320,17 @@ logger = logging.getLogger("causant.gateway")
 from src.proxy.telemetry_shipper import ZeroKnowledgeTelemetryShipper
 
 settings = get_settings()
-ENVIRONMENT = os.getenv("CAUSANT_ENV", "dev")
-DEPLOYMENT_MODE = getattr(settings, "CAUSANT_DEPLOYMENT_MODE", "HYBRID_DEV")
+ENVIRONMENT = os.getenv("CAUSANT_ENV", "dev").strip().lower()
+DEPLOYMENT_MODE = (
+    "CONTROL_PLANE"
+    if ENVIRONMENT in ("prod", "production") and not os.getenv("CAUSANT_DEPLOYMENT_MODE")
+    else getattr(settings, "CAUSANT_DEPLOYMENT_MODE", "HYBRID_DEV")
+)
+ENABLE_BG_AUDITOR = os.getenv("CAUSANT_ENABLE_BG_AUDITOR", "false").strip().lower() in ("1", "true", "yes")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    mode = getattr(settings, "CAUSANT_DEPLOYMENT_MODE", "HYBRID_DEV")
+    mode = DEPLOYMENT_MODE
     logger.info(f"Booting Causant Enterprise Cloud Gateway in [{mode}] mode...")
     
     # Initialize Zero-Knowledge Telemetry Shipper for Enforcer & Hybrid pipelines
@@ -347,20 +352,26 @@ async def lifespan(app: FastAPI):
         app.state.db_pool = None
         logger.info("[ENFORCER Mode] Customer VPC data plane active. Zero cloud DB credentials required.")
 
-        try:
-            await redis_client.ping()
-            logger.info("[ENFORCER Mode] Customer local Redis connected.")
-        except Exception as e:
-            logger.warning(f"[ENFORCER Mode] Local Redis offline: {e}. Utilizing in-process state tracker.")
+        if redis_client is not None:
+            try:
+                await redis_client.ping()
+                logger.info("[ENFORCER Mode] Customer local Redis connected.")
+            except Exception as e:
+                rate_limiter._use_in_memory = True
+                logger.warning(f"[ENFORCER Mode] Local Redis offline: {e}. Using in-memory token-bucket rate limiter.")
+        else:
+            rate_limiter._use_in_memory = True
+            logger.info("[ENFORCER Mode] REDIS_URL unset; using in-memory token-bucket rate limiter.")
 
         yield
 
         logger.info("[ENFORCER Mode] Draining connections...")
         await shipper.stop()
-        try:
-            await redis_client.aclose()
-        except Exception:
-            pass
+        if redis_client is not None:
+            try:
+                await redis_client.aclose()
+            except Exception:
+                pass
 
     elif mode == "CONTROL_PLANE":
         # ====================================================================
@@ -371,16 +382,23 @@ async def lifespan(app: FastAPI):
         app.state.db_pool = database._pool
         logger.info("[CONTROL_PLANE Mode] Database pool connected.")
 
-        try:
-            await redis_client.ping()
-            logger.info("[CONTROL_PLANE Mode] Redis distributed rate-limiter connected.")
-        except Exception as e:
-            logger.warning(f"Redis unavailable: {e}. Rate limiter failing OPEN.")
+        if redis_client is not None:
+            try:
+                await redis_client.ping()
+                logger.info("[CONTROL_PLANE Mode] Redis distributed rate-limiter connected.")
+            except Exception as e:
+                rate_limiter._use_in_memory = True
+                logger.warning(f"Redis unavailable: {e}. Switched to in-memory token-bucket rate limiter.")
+        else:
+            rate_limiter._use_in_memory = True
+            logger.info("[CONTROL_PLANE Mode] REDIS_URL unset; using in-memory token-bucket rate limiter.")
 
-        if app.state.db_pool:
+        if app.state.db_pool and ENABLE_BG_AUDITOR:
             auditor = NeuroTaintAuditor(app.state.db_pool)
             auditor_task = asyncio.create_task(auditor.run_audit_cycle())
             logger.info("[CONTROL_PLANE Mode] NeuroTaint Asynchronous Graph Auditor started.")
+        else:
+            logger.info("[CONTROL_PLANE Mode] Background auditor disabled (set CAUSANT_ENABLE_BG_AUDITOR=true to enable).")
 
         yield
 
@@ -398,10 +416,11 @@ async def lifespan(app: FastAPI):
             await asyncio.wait_for(database.close_db_pool(), timeout=3.0)
         except Exception:
             pass
-        try:
-            await asyncio.wait_for(redis_client.aclose(), timeout=2.0)
-        except Exception:
-            pass
+        if redis_client is not None:
+            try:
+                await asyncio.wait_for(redis_client.aclose(), timeout=2.0)
+            except Exception:
+                pass
 
     else:
         # ====================================================================
@@ -414,13 +433,18 @@ async def lifespan(app: FastAPI):
         else:
             logger.info("[HYBRID_DEV Mode] Operating with in-memory stores (offline DB mode).")
 
-        try:
-            await redis_client.ping()
-            logger.info("Redis distributed rate-limiter connected.")
-        except Exception as e:
-            logger.warning(f"Redis unavailable: {e}. Rate limiter failing OPEN.")
+        if redis_client is not None:
+            try:
+                await redis_client.ping()
+                logger.info("Redis distributed rate-limiter connected.")
+            except Exception as e:
+                rate_limiter._use_in_memory = True
+                logger.warning(f"Redis unavailable: {e}. Switched to in-memory token-bucket rate limiter.")
+        else:
+            rate_limiter._use_in_memory = True
+            logger.info("[HYBRID_DEV Mode] REDIS_URL unset; using in-memory token-bucket rate limiter.")
 
-        if app.state.db_pool:
+        if app.state.db_pool and ENABLE_BG_AUDITOR:
             auditor = NeuroTaintAuditor(app.state.db_pool)
             auditor_task = asyncio.create_task(auditor.run_audit_cycle())
 
@@ -440,10 +464,11 @@ async def lifespan(app: FastAPI):
             await asyncio.wait_for(database.close_db_pool(), timeout=3.0)
         except Exception:
             pass
-        try:
-            await asyncio.wait_for(redis_client.aclose(), timeout=2.0)
-        except Exception:
-            pass
+        if redis_client is not None:
+            try:
+                await asyncio.wait_for(redis_client.aclose(), timeout=2.0)
+            except Exception:
+                pass
 
     logger.info("Shutdown complete.")
 
@@ -515,6 +540,9 @@ elif DEPLOYMENT_MODE == "CONTROL_PLANE":
     app.include_router(analytics.router, prefix=settings.API_V1_STR)
     app.include_router(analytics.router, prefix="/api/v1")
     app.include_router(team.router, prefix=settings.API_V1_STR)
+    app.include_router(team.router, prefix="/api/v1")
+    app.include_router(team.orgs_router, prefix=settings.API_V1_STR)
+    app.include_router(team.orgs_router, prefix="/api/v1")
     app.include_router(api_keys.router, prefix=settings.API_V1_STR)
     app.include_router(api_keys.router, prefix="/api/v1")
     app.include_router(workspaces.router, prefix=settings.API_V1_STR)
@@ -549,6 +577,9 @@ else:
     app.include_router(mcp_proxy.router, prefix=settings.API_V1_STR)
     app.include_router(mcp_proxy.router, prefix="/api/v1")
     app.include_router(team.router, prefix=settings.API_V1_STR)
+    app.include_router(team.router, prefix="/api/v1")
+    app.include_router(team.orgs_router, prefix=settings.API_V1_STR)
+    app.include_router(team.orgs_router, prefix="/api/v1")
 
 @app.get("/health", tags=["System"])
 async def health_check():

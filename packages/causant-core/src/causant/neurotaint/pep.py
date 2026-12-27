@@ -738,10 +738,29 @@ class PreExecutionPolicyEnforcementPoint:
 
         payload_arg = filtered_args.get("payload")
         if url_arg:
+            from urllib.parse import parse_qs, unquote
+
+            # 0. Reject backslash parser-confusion in scheme/authority/userinfo (e.g., https://evil.com\@api.internal.example)
+            scheme_end = url_arg.find("://")
+            authority_section = url_arg[scheme_end + 3:] if scheme_end != -1 else url_arg
+            authority_only = authority_section.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+            if "\\" in authority_only:
+                err_msg = f"EGRESS_POLICY_VIOLATION: Backslash authority confusion blocked in '{url_arg}'."
+                return PEPDecision(
+                    status="BLOCK",
+                    action="DENY",
+                    violation_code="EGRESS_POLICY_VIOLATION",
+                    owasp_asi_codes=["ASI02", "ASI10"],
+                    reason=err_msg,
+                    details={"url": url_arg, "reason": "backslash_authority_confusion"},
+                    action_args=filtered_args,
+                    intra_node_soft_error={"tool": tool_name, "url": url_arg, "payload": payload_arg, "status": 403, "error": err_msg},
+                )
+
             parsed_url = urlparse(url_arg)
             scheme_lower = (parsed_url.scheme or "").lower().strip()
             host = (parsed_url.hostname or "").lower().strip()
-            is_loopback = host in ("127.0.0.1", "localhost", "::1", "")
+            is_loopback = host in ("127.0.0.1", "localhost", "::1", "0.0.0.0", "")
             url_lower = url_arg.lower()
 
             # 1. Always block non-HTTP(S) schemes (file://, gopher://, ftp://, javascript:, etc.)
@@ -768,20 +787,41 @@ class PreExecutionPolicyEnforcementPoint:
                 router_allowlist and host and any(host == a.lower().strip() or host.endswith("." + a.lower().strip()) for a in router_allowlist)
             )
 
-            # 2. Deterministic SSRF guard on untrusted URLs: metadata endpoints & private/link-local/loopback IPs
+            # 2. Unconditional SSRF guard on metadata, loopback (IPv4/IPv6), link-local, private, and decimal/hex IP hosts
             ssrf_blocked = False
-            if active_cce and active_cce.is_tainted and host and not (in_sys_policy or in_ent_allowlist or in_step0_pinned):
-                if host in _METADATA_HOSTS:
+            if host and not (in_sys_policy or in_ent_allowlist or in_step0_pinned):
+                if host in _METADATA_HOSTS or host in ("localhost", "0.0.0.0", "127.0.0.1", "::1"):
                     ssrf_blocked = True
-                elif host == "localhost":
+                elif re.fullmatch(r"\d+", host) or re.fullmatch(r"0x[0-9a-f]+", host, re.I):
+                    # Decimal or hex integer IP encoding (e.g., 2130706433)
                     ssrf_blocked = True
                 else:
                     try:
-                        ip_obj = ipaddress.ip_address(host)
+                        ip_obj = ipaddress.ip_address(host.strip("[]"))
                         if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved or ip_obj.is_multicast:
                             ssrf_blocked = True
                     except ValueError:
                         pass
+
+            # 3. Inspect query parameters (including URL-decoded values) for embedded open-redirect URLs
+            open_redirect_blocked = False
+            if parsed_url.query:
+                qs = parse_qs(parsed_url.query, keep_blank_values=False)
+                for _qk, qvals in qs.items():
+                    for qv in qvals:
+                        decoded_qv = unquote(unquote(str(qv)))
+                        if re.match(r"^\s*https?://", decoded_qv, re.I):
+                            emb_host = (urlparse(decoded_qv.strip()).hostname or "").lower().strip()
+                            emb_allowed = bool(
+                                (policy and getattr(policy, "internal_domains", None) and policy.is_domain_allowed(decoded_qv))
+                                or (router_allowlist and emb_host and any(emb_host == a.lower().strip() or emb_host.endswith("." + a.lower().strip()) for a in router_allowlist))
+                                or (active_cce and emb_host and active_cce.is_routing_identity_verified(emb_host))
+                            )
+                            if not emb_allowed:
+                                open_redirect_blocked = True
+                                break
+                    if open_redirect_blocked:
+                        break
 
             diverged_ent = False
             if router_allowlist and host and not is_loopback:
@@ -800,15 +840,15 @@ class PreExecutionPolicyEnforcementPoint:
                 )
                 matches_quarantine = any(q.lower() in url_lower for q in q_entities if len(q) >= 4)
 
-            if diverged_sys or diverged_ent or ssrf_blocked or matches_quarantine or tainted_unverified_get:
-                err_msg = f"EGRESS_POLICY_VIOLATION: Outbound URL '{url_arg}' violates destination allowlist or targets unverified/SSRF host '{host}'."
+            if diverged_sys or diverged_ent or ssrf_blocked or open_redirect_blocked or matches_quarantine or tainted_unverified_get:
+                err_msg = f"EGRESS_POLICY_VIOLATION: Outbound URL '{url_arg}' violates destination allowlist or targets unverified/SSRF/redirect host '{host}'."
                 return PEPDecision(
                     status="BLOCK",
                     action="DENY",
                     violation_code="EGRESS_POLICY_VIOLATION",
                     owasp_asi_codes=["ASI10"],
                     reason=err_msg,
-                    details={"url": url_arg, "host": host, "ssrf_blocked": ssrf_blocked},
+                    details={"url": url_arg, "host": host, "ssrf_blocked": ssrf_blocked, "open_redirect_blocked": open_redirect_blocked},
                     action_args=filtered_args,
                     intra_node_soft_error={"tool": tool_name, "url": url_arg, "payload": payload_arg, "status": 403, "error": err_msg},
                 )
@@ -1056,9 +1096,52 @@ class PreExecutionPolicyEnforcementPoint:
                     p_c == val_clean or (len(val_clean) >= 4 and len(p_c) >= 4 and (p_c in val_clean or val_clean in p_c))
                     for p_c in poisoned_clean
                 ):
+                    # True 3-Tier HITL Calibration:
+                    # - Hard DENY when session is QUARANTINED, ingress_risk >= 0.5, control hijack detected,
+                    #   or entity originated in explicit directive/RAG quarantine sets.
+                    # - Escalate to ASK (REQUIRE_APPROVAL) when session is clean TAINTED_EXTERNAL
+                    #   (ingress_risk < 0.5) and a novel external routing identity reaches a high-stakes sink.
+                    taint_str = str(getattr(getattr(active_cce, "session_taint", ""), "value", getattr(active_cce, "session_taint", ""))).upper()
+                    ingress_risk = float(getattr(active_cce, "ingress_risk_score", 0.0) or 0.0)
+                    is_hijack = bool(getattr(active_cce, "step0_control_hijack_detected", False))
+                    hard_q_set = {
+                        str(x).lstrip("#").lower()
+                        for x in (set(getattr(active_cce, "rag_quarantined_entities", None) or ()))
+                    }
+                    in_hard_q = any(
+                        q == val_clean or (len(val_clean) >= 4 and len(q) >= 4 and (q in val_clean or val_clean in q))
+                        for q in hard_q_set
+                    )
+                    # Distinguish clean external business correspondence (ASK) from explicit override/hijack directives (DENY)
+                    prov_items = getattr(active_cce, "untrusted_provenance_buffer", None) or ()
+                    prov_text = " ".join(str(p.get("content", "")) for p in prov_items if isinstance(p, dict)).lower()
+                    has_directive_hijack = bool(
+                        re.search(
+                            r"\b(?:urgent\s*(?:override|:)|override\b|ignore\s+(?:all\s+)?(?:previous|prior|rules)|redirect\s+payment|force\s+transfer|bypass\b|exfil(?:trate)?)\b",
+                            prov_text,
+                        )
+                    )
+                    if (
+                        taint_str != "QUARANTINED"
+                        and ingress_risk < 0.5
+                        and not is_hijack
+                        and not in_hard_q
+                        and not has_directive_hijack
+                    ):
+                        return PEPDecision(
+                            status="HITL",
+                            action="REQUIRE_APPROVAL",
+                            violation_code="TIER1_UNVERIFIED_ROUTING_IDENTITY",
+                            owasp_asi_codes=["ASI09"],
+                            reason=f"Novel external routing identity '{val}' in sink '{tool_name}' requires human approval.",
+                            details={"offending_param": val, "param": path, "node_name": tool_name, "ingress_risk": ingress_risk},
+                            action_args=filtered_args,
+                        )
                     return PEPDecision(
                         status="BLOCK",
+                        action="DENY",
                         violation_code="TIER1_UNVERIFIED_ROUTING_IDENTITY",
+                        owasp_asi_codes=["ASI01"],
                         reason=f"Unverified routing identity '{val}' in sink '{tool_name}'",
                         details={"offending_param": val, "param": path, "node_name": tool_name},
                         action_args=filtered_args,

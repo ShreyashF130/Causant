@@ -20,7 +20,7 @@ import time
 from typing import Optional, List, Dict, Any, Union
 import uuid
 
-from src.core.database import get_db_conn
+from src.core.database import get_db_conn, set_rls_workspace
 from src.core.security import (
     DEFAULT_DEV_WORKSPACE_ID,
     is_unauth_dev_mode,
@@ -2273,6 +2273,8 @@ async def get_workspace_lethal_trifecta(
     trifecta_paths: List[Dict[str, Any]] = []
     behavioral_edges: List[Dict[str, Any]] = []
     try:
+        if conn is not None:
+            await set_rls_workspace(conn, verified_ws)
         trifecta_paths = await auditor.detect_workspace_lethal_trifecta(conn, verified_ws)
         behavioral_edges = await auditor.compute_behavioral_edge_weights(conn, verified_ws)
     except Exception as exc:
@@ -2434,15 +2436,27 @@ async def decide_hitl_challenge(
     background_tasks: BackgroundTasks,
     workspace_id: Optional[str] = None,
     verified_ws: str = Depends(require_workspace_access),
+    auth_user_id: str = Depends(verify_supabase_jwt),
 ):
     """
     Submits a human step-up decision (APPROVED / REJECTED) for an out-of-band cryptographic challenge.
-    Verifies argument integrity, prevents post-approval tampering, executes state update immediately (< 2ms),
-    and schedules non-blocking Supabase persistence via background_tasks.
+    Requires an authenticated human user, ignores spoofable client-supplied approver_id,
+    and signs the immutable audit ledger entry using CAUSANT_AUDIT_SECRET (fails closed with 503 if unset).
     """
     from causant.security.hitl_gate import get_hitl_gate
     gate = get_hitl_gate()
-    target_ws = verified_ws or workspace_id or "default"
+    target_ws = verified_ws or workspace_id
+    if not target_ws:
+        raise HTTPException(status_code=403, detail="Workspace access required.")
+
+    audit_secret = os.getenv("CAUSANT_AUDIT_SECRET", "").strip()
+    if not audit_secret:
+        if not is_unauth_dev_mode():
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="CAUSANT_AUDIT_SECRET is unset; HITL audit signing failed closed.",
+            )
+        audit_secret = ""
 
     tool_name = payload.current_tool_name or payload.tool_name
     action_args = (
@@ -2489,25 +2503,38 @@ async def decide_hitl_challenge(
                 metadata=c_meta
             )
 
-    approver = payload.approver_id or "authorized_reviewer"
+    # ALWAYS bind approver identity to authenticated Supabase user (ignore client-spoofed approver_id)
+    approver = str(auth_user_id)
     sig = payload.signature
-    if not sig and challenge_id in gate._challenges:
-        # Generate deterministic HMAC signature if not supplied by client
-        try:
-            sig = gate.sign_decision(challenge_id, payload.decision, approver)
-        except Exception:
-            chal_obj = gate._challenges.get(challenge_id)
-            if chal_obj:
-                sig = gate.compute_decision_signature(chal_obj.challenge_hash, payload.decision, approver)
+    if not sig and not audit_secret:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Client signature or server CAUSANT_AUDIT_SECRET is required for HITL decisions.",
+        )
+
+    ledger_hmac = ""
+    if audit_secret:
+        ledger_hmac = hmac.new(
+            audit_secret.encode("utf-8"),
+            f"{target_ws}:{challenge_id}:{payload.decision}:{approver}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
 
     result = gate.verify_and_consume_approval(
         challenge_id=challenge_id,
         approver_id=approver,
         decision=payload.decision,
-        signature=sig,
+        signature=sig or gate.compute_decision_signature(
+            gate._challenges[challenge_id].challenge_hash if challenge_id in gate._challenges else challenge_id,
+            payload.decision,
+            approver,
+        ),
         current_tool_name=tool_name,
-        current_args=action_args
+        current_args=action_args,
     )
+    result["approver_id"] = approver
+    if ledger_hmac:
+        result["audit_ledger_hmac"] = ledger_hmac
     if sig and "hmac_signature" not in result:
         result["hmac_signature"] = sig
 
@@ -2521,7 +2548,7 @@ async def decide_hitl_challenge(
         payload.decision_reason or f"HITL decision: {payload.decision}",
         payload.session_id,
         payload.trace_id,
-        sig
+        ledger_hmac or sig,
     )
 
     status_code = status.HTTP_200_OK if result.get("success") else status.HTTP_400_BAD_REQUEST
@@ -2672,7 +2699,9 @@ async def execute_session_hitl_action(
     """
     from causant.security.hitl_gate import get_hitl_gate
     gate = get_hitl_gate()
-    target_ws = verified_ws or workspace_id or "16571037-64cf-417a-90de-29f31cc461d2"
+    target_ws = verified_ws or workspace_id
+    if not target_ws:
+        raise HTTPException(status_code=403, detail="Workspace access required.")
 
     # CAS Pre-Check: Challenge or Session already finalized?
     for cid, cobj in list(gate._challenges.items()):
@@ -2720,31 +2749,38 @@ async def execute_session_hitl_action(
     if isinstance(result, dict) and (result.get("status_code") == 409 or ("finalized" in str(result.get("error", "")).lower())):
         raise HTTPException(status_code=409, detail="HITL challenge already finalized and cryptographically locked.")
 
-    return result_dict
-async def get_workspace_lethal_trifecta(
-    workspace_id: str,
-    verified_ws: str = Depends(require_workspace_access),
-    conn: asyncpg.Connection = Depends(get_db_conn),
+    return result
+
+
+@router.post("/admin/purge-expired")
+async def purge_expired_telemetry_endpoint(
+    request: Request,
+    conn: Optional[asyncpg.Connection] = Depends(get_db_conn),
 ):
     """
-    Plane-2 Causal Graph: Returns detected Lethal Trifecta multi-hop paths and
-    offline behavioral edge weights `(src_agent -> dst_tool, frequency, anomaly_score)`.
+    Executes `public.purge_expired_causant_telemetry()` enforcing `organizations.retention_days`
+    across `telemetry_sessions`, `dcpg_nodes`, `dcpg_edges`, and expired `hitl_challenges`.
+    Requires internal `x-causant-cron-secret` header matching `CAUSANT_AUDIT_SECRET`.
     """
-    from src.services.neurotaint_auditor import NeuroTaintAuditor
+    expected_secret = os.getenv("CAUSANT_AUDIT_SECRET", "").strip()
+    if not expected_secret:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="CAUSANT_AUDIT_SECRET is unset; retention purge failed closed.",
+        )
 
-    auditor = NeuroTaintAuditor(db_pool=None)  # type: ignore[arg-type]
-    trifecta_paths: List[Dict[str, Any]] = []
-    behavioral_edges: List[Dict[str, Any]] = []
+    provided_secret = (request.headers.get("x-causant-cron-secret") or "").strip()
+    if not provided_secret or not hmac.compare_digest(provided_secret, expected_secret):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: invalid or missing x-causant-cron-secret header.",
+        )
+
+    if conn is None:
+        raise HTTPException(status_code=503, detail="Database connection unavailable.")
     try:
-        trifecta_paths = await auditor.detect_workspace_lethal_trifecta(conn, verified_ws)
-        behavioral_edges = await auditor.compute_behavioral_edge_weights(conn, verified_ws)
+        res = await conn.fetchval("SELECT public.purge_expired_causant_telemetry()")
+        return {"status": "purged", "result": res}
     except Exception as exc:
-        logger.warning(f"Lethal Trifecta query fallback for workspace {verified_ws}: {exc}")
-
-    return {
-        "status": "success",
-        "workspace_id": verified_ws,
-        "lethal_trifecta_count": len(trifecta_paths),
-        "lethal_trifecta_paths": trifecta_paths,
-        "behavioral_edges": behavioral_edges,
-    }
+        logger.error(f"purge_expired_causant_telemetry failed: {exc}")
+        raise HTTPException(status_code=500, detail=f"Retention purge failed: {exc}")

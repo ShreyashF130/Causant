@@ -616,21 +616,33 @@ async def ingest_telemetry_stream(
             detail="Batch limit exceeded. Maximum 500 telemetry records per payload."
         )
 
-    # Dynamic Workspace Resolution:
-    # 1. Explicit Header X-Causant-Workspace-Id
-    # 2. Workspace ID embedded in events payload (e.g. from protect_agent(app, workspace_id=...))
-    # 3. Authenticated API key's bound workspace
-    explicit_ws = request.headers.get("x-causant-workspace-id")
-    if not explicit_ws and events and isinstance(events[0], dict):
-        cand_ws = events[0].get("workspace_id")
-        if cand_ws and str(cand_ws).lower() not in ("default-local-workspace", "default", "none"):
-            explicit_ws = cand_ws
+    # Strict Tenant Binding: ALWAYS bind strictly to the authenticated API key's workspace_id.
+    # Reject with HTTP 403 if client supplies a mismatched header or payload workspace_id.
+    auth_ws_uuid = _safe_uuid(workspace_id, default_on_fail=False)
+    if not auth_ws_uuid:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid authenticated workspace scope.")
 
-    effective_ws = explicit_ws or workspace_id
-    raw_workspace_uuid = _safe_uuid(effective_ws, default_on_fail=True)
+    header_ws = (request.headers.get("x-causant-workspace-id") or "").strip()
+    if header_ws and header_ws.lower() not in ("default-local-workspace", "default", "none"):
+        header_ws_uuid = _safe_uuid(header_ws, default_on_fail=False)
+        if header_ws_uuid != auth_ws_uuid:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Workspace spoofing blocked: x-causant-workspace-id does not match API key workspace.",
+            )
 
-    if not raw_workspace_uuid:
-        raw_workspace_uuid = _safe_uuid(workspace_id, default_on_fail=True)
+    for ev in events:
+        if isinstance(ev, dict) and ev.get("workspace_id"):
+            ev_ws = str(ev["workspace_id"]).strip()
+            if ev_ws.lower() not in ("default-local-workspace", "default", "none"):
+                ev_ws_uuid = _safe_uuid(ev_ws, default_on_fail=False)
+                if ev_ws_uuid != auth_ws_uuid:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Workspace spoofing blocked: payload workspace_id does not match API key workspace.",
+                    )
+
+    raw_workspace_uuid = auth_ws_uuid
 
     # Ingestion Buffers for Database Persistence
     sessions_to_register: Set[str] = set()
@@ -767,24 +779,39 @@ async def ingest_telemetry_stream(
             
             tool_name = str(item.get("tool_name", "unknown_tool"))[:255]
             
-            # Tool Arguments handling (jsonb)
+            # Metadata-Only Zero-PII Storage (ALL plans — Free, Pro, Enterprise):
+            # Strip raw tool_args values and raw tool_result bodies before persistence.
             raw_args = item.get("tool_args", {})
-            if plan_type == "free":
-                tool_args_json = json.dumps({
-                    "intercepted_evidence": "[REDACTED: Upgrade to PRO for Evidence Logging]"
-                })
+            if isinstance(raw_args, dict):
+                observed_keys = sorted({str(k) for k in raw_args.keys()})
+                args_digest = hashlib.sha256(
+                    json.dumps(raw_args, sort_keys=True, default=str).encode("utf-8")
+                ).hexdigest()
+            elif isinstance(raw_args, list):
+                observed_keys = []
+                args_digest = hashlib.sha256(
+                    json.dumps(raw_args, default=str).encode("utf-8")
+                ).hexdigest()
             else:
-                tool_args_json = json.dumps(raw_args) if isinstance(raw_args, (dict, list)) else json.dumps({"raw": str(raw_args)})
+                observed_keys = []
+                args_digest = hashlib.sha256(str(raw_args).encode("utf-8")).hexdigest()
 
-            safe_payload_hash = item.get("payload_hash", "ENCRYPTED")
-            safe_length = item.get("payload_length", 0)
+            tool_args_json = json.dumps({
+                "storage_mode": "METADATA_ONLY",
+                "observed_keys": observed_keys,
+                "args_sha256": args_digest,
+            })
+
+            safe_payload_hash = item.get("payload_hash") or args_digest
+            safe_length = int(item.get("payload_length", 0) or 0)
             zero_knowledge_result = json.dumps({
-                "hash": safe_payload_hash, 
+                "hash": safe_payload_hash,
                 "bytes": safe_length,
                 "status": "CAGED" if item.get("is_tainted") else "CLEAN",
                 "category": str(item.get("category", "UNKNOWN_ANOMALY")),
                 "threat_score": float(item.get("threat_score", 0.0)),
-                "latency_ms": float(item.get("latency_ms", 0.0))
+                "latency_ms": float(item.get("latency_ms", 0.0)),
+                "acs_disposition": str(item.get("acs_disposition") or item.get("verdict") or "ALLOW"),
             })
             is_tainted = bool(item.get("is_tainted", False))
             canary_token = str(item.get("canary_token")) if item.get("canary_token") else None

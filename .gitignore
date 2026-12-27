@@ -62,3 +62,17 @@ results
 CAUSANT_COMPLETE_INVENTORY.md
 verify_live_fullstack_e2e.py
 migrations
+# Phase 1 launch hygiene
+.env
+**/.env
+*.env
+*.db
+*.sqlite*
+*.pem
+packages/causant-core/build/
+packages/causant-core/src/*.egg-info/
+FRONTEND_SUPABASE_AUDIT.md
+apps/causant-dashboard/node_modules/
+apps/causant-dashboard/.next/
+apps/causant-dashboard/.env*
+"@

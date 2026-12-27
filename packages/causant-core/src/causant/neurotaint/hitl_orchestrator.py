@@ -120,7 +120,29 @@ def create_hitl_challenge_sync(
         },
     )
 
-    if router.forensics_url and router.workspace_id:
+    local_cp_url = (getattr(router, "control_plane_url", None) or "").rstrip("/")
+    if local_cp_url:
+        try:
+            endpoint = f"{local_cp_url}/api/hitl/challenges"
+            payload = json.dumps({
+                "challenge_id": challenge.challenge_id,
+                "trace_id": trace_id,
+                "agent_id": node_name or node_id or principal,
+                "tool_name": tool_name,
+                "tool_args": tool_args,
+                "risk_reason": reason or violation_code or "Step-up approval required",
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                endpoint,
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with _safe_urlopen(req, timeout=2.0):
+                pass
+        except Exception as e:
+            logger.debug("Failed to dispatch challenge to local control plane: %s", e)
+    elif router.forensics_url and router.workspace_id:
         try:
             endpoint = f"{router.forensics_url}/api/v1/forensics/{router.workspace_id}/hitl/challenges"
             payload = json.dumps({
@@ -181,7 +203,17 @@ def poll_challenge_decision_sync(
         if local is not None:
             return local
 
-        if router.forensics_url and router.workspace_id:
+        local_cp_url = (getattr(router, "control_plane_url", None) or "").rstrip("/")
+        if local_cp_url:
+            try:
+                endpoint = f"{local_cp_url}/api/hitl/challenges/{challenge.challenge_id}"
+                data = _sync_http_get_json(endpoint, api_key)
+                parsed = _process_backend_challenge_response(challenge, data)
+                if parsed is not None:
+                    return parsed
+            except Exception:
+                pass
+        elif router.forensics_url and router.workspace_id:
             try:
                 endpoint = f"{router.forensics_url}/api/v1/forensics/{router.workspace_id}/hitl/challenges/{challenge.challenge_id}"
                 data = _sync_http_get_json(endpoint, api_key)

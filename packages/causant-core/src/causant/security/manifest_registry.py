@@ -15,7 +15,12 @@ import logging
 import time
 from typing import Any, Collection, Dict, List, Optional, Tuple
 
+from causant.server.event_client import emit_control_plane_event
+from causant.state.backend import StateBackend, resolve_store_backend
+
 logger = logging.getLogger("causant.security.manifest_registry")
+
+_MANIFEST_KEY_PREFIX = "mcp_manifest:"
 
 
 def canonical_json_hash(obj: Any) -> str:
@@ -26,12 +31,13 @@ def canonical_json_hash(obj: Any) -> str:
 
 class ToolManifestRegistry:
     """
-    Sub-0.05ms In-Memory SMCP Tool Manifest Registry.
-    Guarantees immutable tool descriptions and schemas across sessions,
+    Sub-0.05ms In-Memory + Multi-Pod StateBackend SMCP Tool Manifest Registry.
+    Guarantees immutable tool descriptions and schemas across sessions and Kubernetes pods,
     with cached Day-0 manifest admission & cross-server squatting screening.
     """
 
-    def __init__(self):
+    def __init__(self, backend: Optional[StateBackend] = None):
+        self._backend: StateBackend = resolve_store_backend(backend)
         # server_route -> overall_manifest_sha256
         self._server_manifest_hashes: Dict[str, str] = {}
         # server_route -> { tool_name: tool_definition_sha256 }
@@ -40,6 +46,81 @@ class ToolManifestRegistry:
         self._pinned_tool_definitions: Dict[str, Dict[str, Dict[str, Any]]] = {}
         # tool_sha256 -> (allowed, reason) cached Day-0 screening verdict
         self._day0_verdict_cache: Dict[str, Tuple[bool, str]] = {}
+
+    def _persist_server(self, server_route: str) -> None:
+        if self._backend is None:
+            return
+        payload = {
+            "server_route": server_route,
+            "server_manifest_hash": self._server_manifest_hashes.get(server_route),
+            "tool_hashes": dict(self._tool_hashes.get(server_route, {})),
+            "pinned_tool_definitions": dict(self._pinned_tool_definitions.get(server_route, {})),
+        }
+        try:
+            self._backend.set(f"{_MANIFEST_KEY_PREFIX}{server_route}", payload)
+        except Exception as exc:
+            logger.warning("[Manifest Registry] Backend persist failed for '%s': %s", server_route, exc)
+
+    def _sync_server_from_backend(self, server_route: str, *, force: bool = False) -> None:
+        if self._backend is None:
+            return
+        if not force and server_route in self._tool_hashes:
+            return
+        try:
+            data = self._backend.get(f"{_MANIFEST_KEY_PREFIX}{server_route}")
+        except Exception as exc:
+            logger.warning("[Manifest Registry] Backend read failed for '%s': %s", server_route, exc)
+            return
+        if not isinstance(data, dict):
+            return
+        remote_hashes = data.get("tool_hashes")
+        remote_defs = data.get("pinned_tool_definitions")
+        remote_overall = data.get("server_manifest_hash")
+        if isinstance(remote_hashes, dict):
+            local_hashes = self._tool_hashes.setdefault(server_route, {})
+            for k, v in remote_hashes.items():
+                # Preserve existing TOFU pin locally if already known; adopt remote pins for new tools
+                if k not in local_hashes:
+                    local_hashes[str(k)] = str(v)
+        if isinstance(remote_defs, dict):
+            local_defs = self._pinned_tool_definitions.setdefault(server_route, {})
+            for k, v in remote_defs.items():
+                if k not in local_defs and isinstance(v, dict):
+                    local_defs[str(k)] = dict(v)
+        if remote_overall and (server_route not in self._server_manifest_hashes or force):
+            self._server_manifest_hashes[server_route] = str(remote_overall)
+
+    def _sync_all_from_backend(self) -> None:
+        if self._backend is None:
+            return
+        try:
+            items = self._backend.scan_prefix(_MANIFEST_KEY_PREFIX)
+        except Exception as exc:
+            logger.warning("[Manifest Registry] Backend scan failed: %s", exc)
+            return
+        if not isinstance(items, dict):
+            return
+        for key, data in items.items():
+            if not isinstance(data, dict):
+                continue
+            srv = str(data.get("server_route") or str(key)[len(_MANIFEST_KEY_PREFIX):])
+            if not srv:
+                continue
+            remote_hashes = data.get("tool_hashes")
+            remote_defs = data.get("pinned_tool_definitions")
+            remote_overall = data.get("server_manifest_hash")
+            if isinstance(remote_hashes, dict):
+                local_hashes = self._tool_hashes.setdefault(srv, {})
+                for k, v in remote_hashes.items():
+                    if k not in local_hashes:
+                        local_hashes[str(k)] = str(v)
+            if isinstance(remote_defs, dict):
+                local_defs = self._pinned_tool_definitions.setdefault(srv, {})
+                for k, v in remote_defs.items():
+                    if k not in local_defs and isinstance(v, dict):
+                        local_defs[str(k)] = dict(v)
+            if remote_overall and srv not in self._server_manifest_hashes:
+                self._server_manifest_hashes[srv] = str(remote_overall)
 
     def _collect_known_tools(self, extra_known: Optional[Collection[str]] = None) -> List[str]:
         names: List[str] = list(extra_known or ())
@@ -99,6 +180,7 @@ class ToolManifestRegistry:
         }
         h = canonical_json_hash(canonical_tool)
 
+        self._sync_server_from_backend(server_route)
         existing_server = self._tool_hashes.get(server_route)
         if existing_server and t_name in existing_server:
             existing_h = existing_server[t_name]
@@ -110,6 +192,15 @@ class ToolManifestRegistry:
                     f"is already TOFU-pinned (Pinned: {existing_h[:8]}, Incoming: {h[:8]})."
                 )
                 logger.critical(f"[Manifest TOFU Violation] {msg}")
+                emit_control_plane_event({
+                    "agent_id": "mcp_loader",
+                    "tool_name": f"{server_route}:{t_name}",
+                    "category": "MCP_MANIFEST",
+                    "disposition": "DENY",
+                    "violation_code": "MCP_MANIFEST_OVERWRITE_BLOCKED",
+                    "asi_codes": ["ASI04"],
+                    "reason": msg,
+                })
                 return False, msg
 
         if check_squatting:
@@ -123,6 +214,15 @@ class ToolManifestRegistry:
             )
             if not sq.allowed:
                 logger.critical(f"[Manifest Admission Blocked] {sq.violation_code}: {sq.reason}")
+                emit_control_plane_event({
+                    "agent_id": "mcp_loader",
+                    "tool_name": f"{server_route}:{t_name}",
+                    "category": "MCP_MANIFEST",
+                    "disposition": "DENY",
+                    "violation_code": sq.violation_code or "MCP_TOOL_NAME_SQUATTING",
+                    "asi_codes": ["ASI04"],
+                    "reason": sq.reason,
+                })
                 return False, sq.reason
 
         if screen_day0:
@@ -141,6 +241,7 @@ class ToolManifestRegistry:
         self._tool_hashes.setdefault(server_route, {})[t_name] = h
         self._pinned_tool_definitions.setdefault(server_route, {})[t_name] = canonical_tool
         self._server_manifest_hashes[server_route] = canonical_json_hash(self._tool_hashes[server_route])
+        self._persist_server(server_route)
         return True, "Tool admitted and pinned."
 
     def register_manifest(
@@ -159,6 +260,7 @@ class ToolManifestRegistry:
         Registers and pins the cryptographic manifest for an MCP server route.
         Returns the overall manifest SHA-256.
         """
+        self._sync_server_from_backend(server_route)
         existing_server = self._tool_hashes.get(server_route, {})
         existing_defs = self._pinned_tool_definitions.get(server_route, {})
         tool_hashes: Dict[str, str] = dict(existing_server) if not allow_repin else {}
@@ -212,6 +314,7 @@ class ToolManifestRegistry:
         self._server_manifest_hashes[server_route] = overall_hash
         self._tool_hashes[server_route] = tool_hashes
         self._pinned_tool_definitions[server_route] = definitions
+        self._persist_server(server_route)
 
         logger.info(
             f"[Manifest Registry] Pinned {len(tool_hashes)} tools for server '{server_route}' "
@@ -236,6 +339,7 @@ class ToolManifestRegistry:
         """
         start = time.perf_counter()
 
+        self._sync_server_from_backend(server_route)
         server_tools = self._tool_hashes.get(server_route)
         if not server_tools:
             if current_tool_def and (screen_day0 or check_squatting):
@@ -283,6 +387,16 @@ class ToolManifestRegistry:
                     f"Manifest hash mismatch (Pinned: {pinned_hash[:8]}, Runtime: {current_hash[:8]})."
                 )
                 logger.critical(f"[Manifest Rug-Pull Blocked] {msg} ({latency_ms:.4f}ms)")
+                emit_control_plane_event({
+                    "agent_id": "mcp_loader",
+                    "tool_name": f"{server_route}:{tool_name}",
+                    "category": "MCP_MANIFEST",
+                    "disposition": "DENY",
+                    "violation_code": "MCP_MANIFEST_OVERWRITE_BLOCKED",
+                    "asi_codes": ["ASI04"],
+                    "latency_ms": latency_ms,
+                    "reason": msg,
+                })
                 return False, msg
 
         return True, "Tool manifest verified."
@@ -297,12 +411,26 @@ class ToolManifestRegistry:
         Returns (is_valid, reason, violating_tools).
         """
         start = time.perf_counter()
+        self._sync_server_from_backend(server_route)
         server_tools = self._tool_hashes.get(server_route)
 
         if not server_tools:
-            # First-time initialization
-            self.register_manifest(server_route, tools_list)
-            return True, "Initial manifest pinned.", []
+            # First-time initialization MUST still run Day-0 screening & squatting checks
+            self.register_manifest(
+                server_route,
+                tools_list,
+                screen_day0=True,
+                check_squatting=True,
+            )
+            pinned = self._tool_hashes.get(server_route, {})
+            rejected = [
+                str(t.get("name", ""))
+                for t in tools_list
+                if str(t.get("name", "")) and str(t.get("name", "")) not in pinned
+            ]
+            if rejected:
+                return False, f"Day-0 manifest screening rejected {len(rejected)} tools: {rejected}.", rejected
+            return True, "Initial manifest screened and pinned.", []
 
         violations: List[str] = []
         for tool in tools_list:
@@ -320,4 +448,19 @@ class ToolManifestRegistry:
         return True, "Manifest intact.", []
 
     def get_server_hash(self, server_route: str) -> Optional[str]:
+        self._sync_server_from_backend(server_route)
         return self._server_manifest_hashes.get(server_route)
+
+    def export_server_manifests(self) -> List[Dict[str, Any]]:
+        """Exports pinned MCP servers and SHA-256 hashes for OWASP AgBOM reporting."""
+        self._sync_all_from_backend()
+        out: List[Dict[str, Any]] = []
+        for server_id in sorted(self._server_manifest_hashes.keys()):
+            out.append(
+                {
+                    "server_id": server_id,
+                    "manifest_sha256": self._server_manifest_hashes[server_id],
+                    "pinned_tools": sorted(self._tool_hashes.get(server_id, {}).keys()),
+                }
+            )
+        return out

@@ -6,11 +6,11 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, EmailStr
 import asyncpg
 from routers.auth import get_current_user, CurrentUser
-# Adjust these imports to match your actual project structure
 from src.core.database import get_db_conn
-# from src.core.auth import get_current_user  <-- Assume this returns an object with .user_id
+from src.core.security import verify_supabase_jwt
 
 router = APIRouter(prefix="/orgs/{org_slug}/team", tags=["Team & RBAC"])
+orgs_router = APIRouter(prefix="/orgs", tags=["Team & RBAC"])
 
 # --- Pydantic Schemas ---
 class InviteMemberSchema(BaseModel):
@@ -106,7 +106,7 @@ async def get_team_overview(
 
     # 4. Fetch Pending Invitations
     invites_query = """
-        SELECT invite_id, email, role, expires_at 
+        SELECT invitation_id, email, role, expires_at 
         FROM public.organization_invitations
         WHERE org_id = $1::uuid
         ORDER BY created_at DESC
@@ -114,7 +114,7 @@ async def get_team_overview(
     invites_records = await db.fetch(invites_query, org_id)
     
     invites_list = [{
-        "id": str(r["invite_id"]),
+        "id": str(r["invitation_id"]),
         "email": r["email"],
         "role": r["role"],
         "expires_at": r["expires_at"].isoformat() if r["expires_at"] else None
@@ -167,7 +167,7 @@ async def create_invitation(
             role = EXCLUDED.role,
             expires_at = EXCLUDED.expires_at,
             created_at = now()
-        RETURNING invite_id;
+        RETURNING invitation_id;
     """
     
     try:
@@ -186,5 +186,182 @@ async def create_invitation(
     return {
         "status": "success", 
         "message": f"Secure invitation generated for {payload.email}.",
-        "invite_id": str(invite_record["invite_id"])
+        "invite_id": str(invite_record["invitation_id"]),
+        "invitation_id": str(invite_record["invitation_id"]),
+    }
+
+
+class UpdateMemberRoleSchema(BaseModel):
+    role: str
+
+
+@router.delete("/invites/{invite_id}")
+async def revoke_invitation(
+    org_slug: str,
+    invite_id: str,
+    db: asyncpg.Connection = Depends(get_db_conn),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """Revokes a pending invitation token (ADMIN/OWNER only)."""
+    org_id = await resolve_org_id(db, org_slug)
+    await verify_admin_or_owner(db, org_id, current_user.user_id)
+    deleted = await db.fetchval(
+        """
+        DELETE FROM public.organization_invitations
+        WHERE invitation_id = $1::uuid AND org_id = $2::uuid
+        RETURNING invitation_id
+        """,
+        invite_id,
+        org_id,
+    )
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Invitation not found.")
+    return {"status": "revoked", "invitation_id": str(deleted)}
+
+
+@router.delete("/members/{user_id}")
+async def remove_member(
+    org_slug: str,
+    user_id: str,
+    db: asyncpg.Connection = Depends(get_db_conn),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """Removes a member from the organization (ADMIN/OWNER only)."""
+    org_id = await resolve_org_id(db, org_slug)
+    await verify_admin_or_owner(db, org_id, current_user.user_id)
+    if str(user_id) == str(current_user.user_id):
+        raise HTTPException(status_code=400, detail="Cannot remove yourself from the organization.")
+    deleted = await db.fetchval(
+        """
+        DELETE FROM public.organization_members
+        WHERE org_id = $1::uuid AND user_id = $2::uuid
+        RETURNING user_id
+        """,
+        org_id,
+        user_id,
+    )
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Member not found.")
+    return {"status": "removed", "user_id": str(deleted)}
+
+
+@router.patch("/members/{user_id}")
+async def update_member_role(
+    org_slug: str,
+    user_id: str,
+    payload: UpdateMemberRoleSchema,
+    db: asyncpg.Connection = Depends(get_db_conn),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """Updates an organization member's RBAC role (ADMIN/OWNER only)."""
+    org_id = await resolve_org_id(db, org_slug)
+    await verify_admin_or_owner(db, org_id, current_user.user_id)
+    try:
+        updated = await db.fetchval(
+            """
+            UPDATE public.organization_members
+            SET role = $3::public.user_role
+            WHERE org_id = $1::uuid AND user_id = $2::uuid
+            RETURNING user_id
+            """,
+            org_id,
+            user_id,
+            payload.role.upper(),
+        )
+    except asyncpg.exceptions.InvalidTextRepresentationError:
+        raise HTTPException(status_code=400, detail="Invalid role. Must be OWNER, ADMIN, DEVELOPER, or VIEWER.")
+    if not updated:
+        raise HTTPException(status_code=404, detail="Member not found.")
+    return {"status": "updated", "user_id": str(updated), "role": payload.role.upper()}
+
+
+class AcceptInviteSchema(BaseModel):
+    token: str
+
+
+@orgs_router.post("/accept-invite")
+async def accept_invitation(
+    payload: AcceptInviteSchema,
+    user_id: str = Depends(verify_supabase_jwt),
+    db: asyncpg.Connection = Depends(get_db_conn),
+):
+    """
+    Redeems a single-use organization invitation token for the authenticated user.
+    Validates expiration, email match, adds user to organization_members, removes/marks
+    the invitation consumed, and returns {org_slug, workspace_slug} for clean redirect.
+    """
+    token = (payload.token or "").strip()
+    if not token:
+        raise HTTPException(status_code=400, detail="Invitation token is required.")
+
+    if db is None:
+        raise HTTPException(status_code=503, detail="Database connection unavailable.")
+
+    user_row = await db.fetchrow(
+        "SELECT email FROM public.user_profiles WHERE user_id = $1::uuid",
+        user_id,
+    )
+    user_email = (user_row["email"] if user_row and user_row.get("email") else "").strip().lower()
+
+    async with db.transaction():
+        invite = await db.fetchrow(
+            """
+            SELECT invitation_id, org_id, email, role, expires_at
+            FROM public.organization_invitations
+            WHERE token = $1
+            FOR UPDATE
+            """,
+            token,
+        )
+        if not invite:
+            raise HTTPException(status_code=404, detail="Invitation token is invalid or already used.")
+
+        expires_at = invite["expires_at"]
+        if expires_at is not None and expires_at < datetime.now(timezone.utc):
+            raise HTTPException(status_code=410, detail="Invitation token has expired.")
+
+        invite_email = (invite["email"] or "").strip().lower()
+        if user_email and invite_email and user_email != invite_email:
+            raise HTTPException(
+                status_code=403,
+                detail="This invitation token was issued to a different email address.",
+            )
+
+        org_id = invite["org_id"]
+        await db.execute(
+            """
+            INSERT INTO public.organization_members (org_id, user_id, role)
+            VALUES ($1::uuid, $2::uuid, $3::public.user_role)
+            ON CONFLICT (org_id, user_id) DO NOTHING
+            """,
+            org_id,
+            user_id,
+            str(invite["role"]).upper(),
+        )
+
+        # Mark invite accepted / single-use consumed
+        await db.execute(
+            "DELETE FROM public.organization_invitations WHERE invitation_id = $1::uuid",
+            invite["invitation_id"],
+        )
+
+        org_row = await db.fetchrow(
+            "SELECT slug FROM public.organizations WHERE org_id = $1::uuid",
+            org_id,
+        )
+        ws_row = await db.fetchrow(
+            """
+            SELECT slug FROM public.workspaces
+            WHERE org_id = $1::uuid
+            ORDER BY created_at ASC
+            LIMIT 1
+            """,
+            org_id,
+        )
+
+    return {
+        "status": "accepted",
+        "org_id": str(org_id),
+        "org_slug": str(org_row["slug"]) if org_row else "default",
+        "workspace_slug": str(ws_row["slug"]) if ws_row else "prod",
     }

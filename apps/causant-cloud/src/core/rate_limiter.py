@@ -6,14 +6,18 @@ import redis.asyncio as redis
 
 logger = logging.getLogger("causant.rate_limiter")
 
-# 1. Distributed Redis Pool
-REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
-redis_client = redis.from_url(
-    REDIS_URL,
-    encoding="utf-8",
-    decode_responses=True,
-    socket_connect_timeout=0.2,
-    socket_timeout=0.2
+# 1. Distributed Redis Pool (only initialized when REDIS_URL is explicitly configured)
+REDIS_URL = (os.getenv("REDIS_URL") or "").strip()
+redis_client = (
+    redis.from_url(
+        REDIS_URL,
+        encoding="utf-8",
+        decode_responses=True,
+        socket_connect_timeout=0.2,
+        socket_timeout=0.2,
+    )
+    if REDIS_URL
+    else None
 )
 
 # 2. Atomic Lua Token Bucket Script
@@ -62,10 +66,10 @@ class DistributedRateLimiter:
         }
         # In dev mode or without configured remote Redis, default to zero-latency in-memory bucket
         is_dev = os.getenv("CAUSANT_ENV", "dev") == "dev"
-        self._use_in_memory = is_dev or (not os.getenv("REDIS_URL"))
+        self._use_in_memory = is_dev or (redis_client is None)
         self._memory_buckets: Dict[str, Tuple[float, float]] = {}
         try:
-            self.script = redis_client.register_script(TOKEN_BUCKET_LUA)
+            self.script = redis_client.register_script(TOKEN_BUCKET_LUA) if redis_client is not None else None
         except Exception:
             self.script = None
             self._use_in_memory = True

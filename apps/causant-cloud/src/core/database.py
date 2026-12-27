@@ -108,7 +108,11 @@ async def init_db_pool(db_url: Optional[str] = None):
             timeout=3.0
         )
         if _pool:
-            await run_startup_migrations(_pool)
+            import os
+            if os.getenv("CAUSANT_ENV", "dev").lower() not in ("prod", "production"):
+                await run_startup_migrations(_pool)
+            else:
+                logger.info("[production] Skipping legacy startup auto-migrations (use explicit SQL migrations).")
     except Exception as e:
         if getattr(settings, "CAUSANT_DEPLOYMENT_MODE", "HYBRID_DEV") == "HYBRID_DEV":
             logger.warning(f"[HYBRID_DEV Mode] Could not connect via raw TCP asyncpg ({e}). Utilizing resilient Supabase REST client.")
@@ -124,18 +128,42 @@ async def close_db_pool():
         await _pool.close()
         _pool = None
 
+async def set_rls_workspace(conn: asyncpg.Connection, workspace_id: str) -> None:
+    """
+    Activates PostgreSQL Row-Level Security tenant isolation for the current transaction.
+    Matches policy: current_setting('app.current_workspace_id', true).
+    """
+    if conn is not None and workspace_id:
+        await conn.execute(
+            "SELECT set_config('app.current_workspace_id', $1, true)",
+            str(workspace_id),
+        )
+
+
 async def get_db_conn() -> AsyncGenerator[Optional[asyncpg.Connection], None]:
     """
     FastAPI Dependency.
     Injects an active database connection from the pool, or None if in ENFORCER or offline mode.
+    Acquires strictly inside try/except so endpoint HTTPExceptions propagate cleanly without
+    triggering RuntimeError('generator didn't stop after athrow()').
     """
     if _pool is None:
         yield None
         return
-    
+
+    conn: Optional[asyncpg.Connection] = None
     try:
-        async with _pool.acquire(timeout=1.5) as conn:
-            yield conn
+        conn = await _pool.acquire(timeout=1.5)
     except Exception as e:
         logger.warning(f"Database connection acquisition timed out or failed ({e}). Yielding fallback None.")
         yield None
+        return
+
+    try:
+        yield conn
+    finally:
+        if conn is not None:
+            try:
+                await _pool.release(conn)
+            except Exception as e:
+                logger.warning(f"Failed to release database connection cleanly: {e}")
