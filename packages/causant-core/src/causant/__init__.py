@@ -3,7 +3,7 @@
 Causant v2: Industrial Multi-Agent Security Platform.
 """
 
-__version__ = "2.0.0"
+__version__ = "2.0.1"
 
 from causant.neurotaint.cce import CausantContextEnvelope, SessionTaint
 from causant.neurotaint.engine import (

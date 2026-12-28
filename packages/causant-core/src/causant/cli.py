@@ -32,7 +32,7 @@ Examples:
     parser.add_argument(
         "--version", "-v",
         action="version",
-        version="causant-core 2.0.0"
+        version="causant-core 2.0.1"
     )
 
     subparsers = parser.add_subparsers(dest="subcommand", title="Commands")

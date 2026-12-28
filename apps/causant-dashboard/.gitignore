@@ -56,3 +56,7 @@ apps/causant-dashboard/node_modules/
 apps/causant-dashboard/.next/
 apps/causant-dashboard/.env*
 "@
+
+
+AGENTS.md
+CLAUDE.md

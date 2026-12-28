@@ -273,37 +273,67 @@ ROLE_CAPABILITY_MATRIX: Dict[str, int] = {
 }
 
 
+_ROLE_NEGATION_TOKENS = frozenset({"not", "non", "no", "ex", "former", "un", "de"})
+_GENERIC_UNPREFIXED_ROLES = frozenset({"user", "head"})
+
+
 def resolve_role_ceiling(
     roles: Union[str, List[str]],
     custom_matrix: Optional[Dict[str, int]] = None,
+    unknown_role_policy: str = "read_only",
 ) -> int:
     """
     Resolves the composite 64-bit RBAC role capability ceiling C_role
     by taking the bitwise-OR union across all assigned principal roles.
+
+    Explicit role names in ``matrix`` (including ``"user"``) are matched first.
+    Token-bounded suffixes (e.g. ``"corp_finance_manager"`` -> ``"finance_manager"``)
+    are matched only when no negation token is present and never match generic
+    single tokens like ``"user"`` or ``"head"`` (preventing ``"sub_user"`` or
+    ``"not_admin"`` from escalating privileges).
+
+    Unknown roles fail safe according to ``unknown_role_policy``:
+      - ``"read_only"`` (default): contributes ``ToolCategoryBitmap.READ_ONLY`` (1)
+      - ``"deny_all"``: contributes ``ToolCategoryBitmap.NONE`` (0)
     """
-    matrix = custom_matrix or ROLE_CAPABILITY_MATRIX
+    policy_norm = (unknown_role_policy or "read_only").strip().lower()
+    if policy_norm not in ("read_only", "deny_all"):
+        raise ValueError(
+            f"Invalid unknown_role_policy {unknown_role_policy!r}; expected 'read_only' or 'deny_all'."
+        )
+    fallback_mask = (
+        ToolCategoryBitmap.NONE if policy_norm == "deny_all" else ToolCategoryBitmap.READ_ONLY
+    )
+
+    matrix = {k.lower().strip(): int(v) for k, v in (custom_matrix or ROLE_CAPABILITY_MATRIX).items()}
     if isinstance(roles, str):
         role_list = [r.strip() for r in roles.split(",") if r.strip()]
     else:
-        role_list = list(roles)
+        role_list = [str(r).strip() for r in roles if str(r).strip()]
 
     if not role_list:
-        return matrix.get("user", ToolCategoryBitmap.READ | ToolCategoryBitmap.WRITE | ToolCategoryBitmap.COMMUNICATION)
+        return fallback_mask
 
     ceiling = 0
     for r in role_list:
         r_clean = r.lower().strip()
         if r_clean in matrix:
             ceiling |= matrix[r_clean]
-        else:
-            matched = False
-            for k, mask in matrix.items():
-                if k in r_clean:
-                    ceiling |= mask
+            continue
+
+        tokens = [t for t in re.split(r"[^a-z0-9]+", r_clean) if t]
+        matched = False
+        if len(tokens) > 1 and not any(t in _ROLE_NEGATION_TOKENS for t in tokens):
+            for idx in range(1, len(tokens)):
+                suffix = "_".join(tokens[idx:])
+                if suffix in _GENERIC_UNPREFIXED_ROLES:
+                    continue
+                if suffix in matrix:
+                    ceiling |= matrix[suffix]
                     matched = True
                     break
-            if not matched:
-                ceiling |= matrix.get("user", ToolCategoryBitmap.READ | ToolCategoryBitmap.WRITE)
+        if not matched:
+            ceiling |= fallback_mask
     return ceiling
 
 
